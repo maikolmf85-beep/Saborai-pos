@@ -50,6 +50,8 @@ export interface ShiftSystemSummary {
 export interface CashRegister {
   id: string; // ej. 'caja-01', 'caja-02'
   name: string; // ej. 'Caja 1 - Barra Principal'
+  /** UUID de pos_branches para cajas cargadas desde cloud. */
+  branchId?: string;
   terminalCode: string; // '00001' (5 dígitos oficial DGT Hacienda)
   branchCode: string; // '001' (3 dígitos sucursal)
   isDefault?: boolean;

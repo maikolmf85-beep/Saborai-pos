@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { supabaseClient } from '../lib/supabaseClient';
 import { Table, KDSOrder, MenuItem } from '../types';
 import { resolveRealtimeTables } from '../services/tableSync';
-import { resolveRealtimeTenantZones } from '../services/tenantZones';
+import { normalizeTenantZones, resolveRealtimeTenantZones } from '../services/tenantZones';
 
 export function useRealtimeSync(
   tenantId: string | undefined,
@@ -12,7 +12,8 @@ export function useRealtimeSync(
   onUpdateShifts: (shiftsMap: any, skipBroadcast: boolean) => void,
   onUpdateTenant: (tenant: any, skipBroadcast: boolean) => void,
   onUpdateStaff: (staff: any[], skipBroadcast: boolean) => void,
-  getCurrentState: () => any
+  getCurrentState: () => any,
+  branchScope: { enabled: boolean; branchId?: string; ready?: boolean } = { enabled: false }
 ) {
   const channelRef = useRef<any>(null);
 
@@ -35,6 +36,8 @@ export function useRealtimeSync(
       .on('broadcast', { event: 'sync-tables' }, ({ payload }) => {
         const currentState = callbacksRef.current.getCurrentState();
         if (String(currentState.tenant?.id) !== String(tenantId)) return;
+        if (branchScope.enabled && (!branchScope.branchId || !branchScope.ready || currentState.branchReady !== true
+          || payload?.branchId !== branchScope.branchId || currentState.branchId !== branchScope.branchId)) return;
         const localTables = currentState.tables || [];
         const resolved = resolveRealtimeTables(localTables, payload?.tables, payload?.snapshot === true);
         if (resolved) callbacksRef.current.onUpdateTables(resolved as Table[], true);
@@ -89,12 +92,14 @@ export function useRealtimeSync(
       .on('broadcast', { event: 'sync-tenant' }, ({ payload }) => {
         const currentState = callbacksRef.current.getCurrentState();
         if (String(currentState.tenant?.id) !== String(tenantId) || String(payload?.tenant?.id) !== String(tenantId)) return;
-        const zones = resolveRealtimeTenantZones(
-          payload.tenant.zones,
-          currentState.tenant?.zones,
-          payload.snapshot === true,
-          Boolean(currentState.hasLocalData)
-        );
+        const zones = branchScope.enabled
+          ? normalizeTenantZones(currentState.tenant?.zones)
+          : resolveRealtimeTenantZones(
+              payload.tenant.zones,
+              currentState.tenant?.zones,
+              payload.snapshot === true,
+              Boolean(currentState.hasLocalData)
+            );
           
         // Merge menuCategories
         const localCats = currentState.tenant?.menuCategories || [];
@@ -127,10 +132,20 @@ export function useRealtimeSync(
           }
 
           channel.send({ type: 'broadcast', event: 'sync-shifts', payload: { shiftsMap: state.shiftsMap } });
-          channel.send({ type: 'broadcast', event: 'sync-tables', payload: { tables: state.tables, snapshot: true } });
+          if (!branchScope.enabled || (branchScope.branchId && branchScope.ready && state.branchReady === true)) {
+            channel.send({ type: 'broadcast', event: 'sync-tables', payload: {
+              ...(branchScope.enabled ? { branchId: branchScope.branchId } : {}),
+              tables: state.tables,
+              snapshot: true
+            } });
+          }
           channel.send({ type: 'broadcast', event: 'sync-kds', payload: { orders: state.kdsOrders } });
           channel.send({ type: 'broadcast', event: 'sync-menu', payload: { menuItems: state.menuItems } });
-          channel.send({ type: 'broadcast', event: 'sync-tenant', payload: { tenant: state.tenant, snapshot: true } });
+          const { zones: _zones, ...tenantWithoutBranchZones } = state.tenant || {};
+          channel.send({ type: 'broadcast', event: 'sync-tenant', payload: {
+            tenant: branchScope.enabled ? tenantWithoutBranchZones : state.tenant,
+            snapshot: true
+          } });
           const safeStaff = (state.staff || []).map((member: any) => {
             const { pin: _pin, ...safeMember } = member;
             return safeMember;
@@ -150,15 +165,21 @@ export function useRealtimeSync(
     return () => {
       client.removeChannel(channel);
     };
-  }, [tenantId]); // Only re-subscribe if tenantId changes
+  }, [tenantId, branchScope.enabled, branchScope.branchId, branchScope.ready]);
 
   // Expose broadcast functions
   const broadcastTables = (newTables: Table[]) => {
-    if (channelRef.current) {
+    const currentState = getCurrentState();
+    if (channelRef.current && (!branchScope.enabled || (branchScope.branchId && branchScope.ready
+      && currentState.branchReady === true && currentState.branchId === branchScope.branchId))) {
       channelRef.current.send({
         type: 'broadcast',
         event: 'sync-tables',
-        payload: { tables: newTables, snapshot: true },
+        payload: {
+          ...(branchScope.enabled ? { branchId: branchScope.branchId } : {}),
+          tables: newTables,
+          snapshot: true
+        },
       });
     }
   };
@@ -195,10 +216,11 @@ export function useRealtimeSync(
 
   const broadcastTenant = (tenant: any) => {
     if (channelRef.current) {
+      const { zones: _zones, ...tenantWithoutBranchZones } = tenant || {};
       channelRef.current.send({
         type: 'broadcast',
         event: 'sync-tenant',
-        payload: { tenant },
+        payload: { tenant: branchScope.enabled ? tenantWithoutBranchZones : tenant },
       });
     }
   };

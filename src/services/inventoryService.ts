@@ -1,5 +1,5 @@
-import { MenuItem } from '../types';
-import { getTenantItem, setTenantItem } from './tenantStorage';
+import type { MenuItem } from '../types';
+import { getTenantItem, setTenantItem } from './tenantStorage.ts';
 
 const MENU_STORAGE_KEY = 'menu';
 const INVENTORY_MOVEMENTS_KEY = 'inventory_movements';
@@ -97,7 +97,7 @@ export class InventoryService {
    * currentStock = currentStock - (requiredQty * cantidadPlatos)
    */
   public deductItemsStock(
-    items: Array<{ name: string; quantity: number }>,
+    items: Array<{ name: string; quantity: number; menuItemId?: string }>,
     movementType: InventoryMovement['type'] | string = 'SALE_DEDUCTION'
   ): { updatedMenu: MenuItem[]; depletedItems: string[] } {
     const menu = this.getMenu();
@@ -114,15 +114,24 @@ export class InventoryService {
     const movements: InventoryMovement[] = [];
     const now = new Date().toISOString();
 
-    // Mapeo rápido de platillos a descontar por nombre normalizado
-    const itemsMap = new Map<string, number>();
+    // La identidad del menú evita descontar un producto homónimo equivocado.
+    // Las líneas antiguas siguen usando el fallback por nombre.
+    const quantitiesByMenuItemId = new Map<string, number>();
+    const quantitiesByName = new Map<string, number>();
     for (const item of items) {
-      const key = item.name.trim().toLowerCase();
-      itemsMap.set(key, (itemsMap.get(key) || 0) + item.quantity);
+      const quantity = Number(item.quantity);
+      if (!Number.isFinite(quantity) || quantity <= 0) continue;
+      const menuItemId = typeof item.menuItemId === 'string' ? item.menuItemId.trim() : '';
+      if (menuItemId) {
+        quantitiesByMenuItemId.set(menuItemId, (quantitiesByMenuItemId.get(menuItemId) || 0) + quantity);
+      } else {
+        const key = item.name.trim().toLowerCase();
+        quantitiesByName.set(key, (quantitiesByName.get(key) || 0) + quantity);
+      }
     }
 
     const updatedMenu = menu.map(prod => {
-      const matchQty = itemsMap.get(prod.name.trim().toLowerCase());
+      const matchQty = quantitiesByMenuItemId.get(prod.id) ?? quantitiesByName.get(prod.name.trim().toLowerCase());
       if (!matchQty || matchQty <= 0) return prod;
 
       // Si el platillo no tiene receta ni ingredientes configurados, continúa

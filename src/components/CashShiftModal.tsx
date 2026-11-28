@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   Receipt, 
@@ -43,6 +43,7 @@ import {
 } from '../types/cashShift';
 import { UserProfile, TenantInfo } from '../types';
 import { cashShiftService } from '../services/cashShiftService';
+import { dailyCashService, DailyCashStatus } from '../services/dailyCashService';
 import { auditService, AuditEvent } from '../services/auditService';
 import { soundService } from '../services/soundEffects';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -82,6 +83,15 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
   const [selectedRegisterId, setSelectedRegisterId] = useState<string>('');
   const [historyFilterRegisterId, setHistoryFilterRegisterId] = useState<string>('ALL');
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [dailyCashStatus, setDailyCashStatus] = useState<DailyCashStatus | null>(null);
+  const [dailyCashLoading, setDailyCashLoading] = useState(false);
+  const [dailyCashBusy, setDailyCashBusy] = useState(false);
+  const [dailyCashError, setDailyCashError] = useState<string | null>(null);
+  const [openingShiftBusy, setOpeningShiftBusy] = useState(false);
+  const [closingShiftBusy, setClosingShiftBusy] = useState(false);
+  const dailyCashRequestRef = useRef(0);
+  const dailyCashActionLockRef = useRef(false);
+  const shiftActionLockRef = useRef(false);
 
   // Opening form state
   const [initialFloatInput, setInitialFloatInput] = useState<number>(50000);
@@ -220,6 +230,55 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
     }
   }, [isOpen, currentUser, initialTab, staffList, tenant.zones, initialZone]);
 
+  useEffect(() => {
+    if (!isOpen || !dailyCashService.supportsRemoteTenant(tenant.id) || !selectedRegisterId) {
+      setDailyCashStatus(null);
+      setDailyCashLoading(false);
+      setDailyCashError(null);
+      return;
+    }
+
+    let cancelled = false;
+    let inFlight = false;
+    setDailyCashStatus(null);
+    setDailyCashError(null);
+
+    const refresh = async () => {
+      if (cancelled || inFlight || dailyCashActionLockRef.current) return;
+      const register = cashShiftService.getCashRegisters().find(item => item.id === selectedRegisterId);
+      if (!register) {
+        setDailyCashError('No se encontró la caja seleccionada para consultar la sesión diaria.');
+        return;
+      }
+      const requestId = ++dailyCashRequestRef.current;
+      inFlight = true;
+      setDailyCashLoading(true);
+      try {
+        const status = await dailyCashService.getStatus(tenant.id, register.id, register.branchId);
+        if (!cancelled && requestId === dailyCashRequestRef.current) {
+          setDailyCashStatus(status);
+          setDailyCashError(null);
+        }
+      } catch (error: any) {
+        if (!cancelled && requestId === dailyCashRequestRef.current) {
+          setDailyCashError(error?.message || 'No se pudo consultar la sesión diaria en el servidor.');
+        }
+      } finally {
+        inFlight = false;
+        if (!cancelled && requestId === dailyCashRequestRef.current) setDailyCashLoading(false);
+      }
+    };
+
+    void refresh();
+    const interval = window.setInterval(() => void refresh(), 30000);
+    window.addEventListener('focus', refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [isOpen, tenant.id, selectedRegisterId]);
+
   const refreshData = (regId?: string) => {
     const targetRegId = regId || selectedRegisterId || cashShiftService.getCurrentRegisterId();
     const shift = cashShiftService.getActiveShift(targetRegId);
@@ -285,7 +344,7 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
   ));
 
   // Handlers
-  const handleOpenShiftSubmit = () => {
+  const handleOpenShiftSubmit = async () => {
     setOpeningError(null);
 
     const cashierToUse = selectedOpeningCashier;
@@ -327,9 +386,18 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
       return;
     }
 
+    if (dailyCashService.supportsRemoteTenant(tenant.id) && dailyCashStatus?.session?.status !== 'OPEN') {
+      setOpeningError('Primero abre la caja diaria con “Abrir caja”; el turno se mantiene como una operación separada.');
+      soundService.playErrorBuzz();
+      return;
+    }
+    if (shiftActionLockRef.current) return;
+
+    shiftActionLockRef.current = true;
+    setOpeningShiftBusy(true);
     try {
       const validOpeningZones = getInitialShiftZones(tenant.zones, openingZones);
-      const newShift = cashShiftService.openShift(
+      const newShift = await cashShiftService.openShift(
         tenant,
         cashierToUse,
         initialFloatInput,
@@ -347,7 +415,83 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
       if (returnToFloorAfterOpen) onClose();
     } catch (err: any) {
       setOpeningError(err.message || 'Error al abrir caja.');
+    } finally {
+      shiftActionLockRef.current = false;
+      setOpeningShiftBusy(false);
     }
+  };
+
+  const handleOpenDailyCash = async () => {
+    if (dailyCashActionLockRef.current || activeShift) return;
+    const register = cashShiftService.getCashRegisters().find(item => item.id === selectedRegisterId);
+    if (!register) {
+      setDailyCashError('No se encontró la caja seleccionada para abrir la caja diaria.');
+      return;
+    }
+    dailyCashActionLockRef.current = true;
+    const requestId = ++dailyCashRequestRef.current;
+    setDailyCashBusy(true);
+    setDailyCashError(null);
+    try {
+      const status = await dailyCashService.open(tenant.id, register.id, register.branchId);
+      if (requestId === dailyCashRequestRef.current) setDailyCashStatus(status);
+      soundService.playSuccessChime();
+    } catch (error: any) {
+      setDailyCashError(error?.message || 'No se pudo abrir la caja diaria. La apertura no se aplicó localmente.');
+      soundService.playErrorBuzz();
+    } finally {
+      dailyCashActionLockRef.current = false;
+      setDailyCashBusy(false);
+    }
+  };
+
+  const handleRequestCloseDailyCash = () => {
+    const session = dailyCashStatus?.session;
+    if (!session || session.status !== 'OPEN') return;
+    if (!session.canClose) {
+      setDailyCashError('Solo la persona que abrió esta sesión diaria puede cerrarla.');
+      return;
+    }
+    if (activeShift) {
+      setDailyCashError('Cierra primero el turno de esta caja; la sesión diaria permanece abierta hasta entonces.');
+      return;
+    }
+
+    const register = cashShiftService.getCashRegisters().find(item => item.id === selectedRegisterId);
+    if (!register) {
+      setDailyCashError('No se encontró la caja seleccionada para cerrar la caja diaria.');
+      return;
+    }
+    setDailyCashError(null);
+    setConfirmConfig({
+      isOpen: true,
+      title: '¿Cerrar caja diaria?',
+      message: `Se cerrará la sesión diaria de ${register.name} correspondiente al ${session.businessDate}. El turno ya está separado y no se cerrará con esta acción.`,
+      confirmLabel: 'Cerrar caja',
+      type: 'warning',
+      onConfirm: async () => {
+        if (dailyCashActionLockRef.current) return;
+        dailyCashActionLockRef.current = true;
+        const requestId = ++dailyCashRequestRef.current;
+        setDailyCashBusy(true);
+        setDailyCashError(null);
+        setConfirmConfig(previous => ({ ...previous, isOpen: false }));
+        try {
+          const status = await dailyCashService.close(tenant.id, register.id, register.branchId || '', session.businessDate);
+          if (status.session?.businessDate === session.businessDate && status.session.status !== 'CLOSED') {
+            throw new Error('El servidor no confirmó el cierre diario; la caja sigue abierta.');
+          }
+          if (requestId === dailyCashRequestRef.current) setDailyCashStatus(status);
+          soundService.playSuccessChime();
+        } catch (error: any) {
+          setDailyCashError(error?.message || 'No se pudo cerrar la caja diaria. La sesión permanece abierta.');
+          soundService.playErrorBuzz();
+        } finally {
+          dailyCashActionLockRef.current = false;
+          setDailyCashBusy(false);
+        }
+      }
+    });
   };
 
   const handleAddMovementSubmit = (e: React.FormEvent) => {
@@ -412,9 +556,13 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
       message: `Estás a punto de cerrar el turno de ${currentRegisterObj?.name || 'la caja'} y generar el Reporte Z oficial. Se registrará un total en efectivo contado de ₡${countedCashTotal.toLocaleString()} y datáfonos de ₡${totalDataphonesCounted.toLocaleString()}. ¿Deseas proceder?`,
       confirmLabel: 'Sí, cerrar turno',
       type: 'warning',
-      onConfirm: () => {
+      onConfirm: async () => {
+        if (shiftActionLockRef.current) return;
+        shiftActionLockRef.current = true;
+        setClosingShiftBusy(true);
+        setConfirmConfig(previous => ({ ...previous, isOpen: false }));
         try {
-          const { closedShift, zReport } = cashShiftService.closeShift(
+          const { closedShift, zReport } = await cashShiftService.closeShift(
             countedCashTotal,
             totalDataphonesCounted,
             Number(countedSinpeInput || 0),
@@ -428,7 +576,6 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
           soundService.playSuccessChime();
           setActiveShift(null);
           refreshData(selectedRegisterId);
-          setConfirmConfig(prev => ({ ...prev, isOpen: false }));
           onClose();
 
           if (zReport && onOpenZReport) {
@@ -437,7 +584,9 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
         } catch (err: any) {
           setCloseError(err.message || 'Error al cerrar caja.');
           soundService.playErrorBuzz();
-          setConfirmConfig(prev => ({ ...prev, isOpen: false }));
+        } finally {
+          shiftActionLockRef.current = false;
+          setClosingShiftBusy(false);
         }
       }
     });
@@ -537,6 +686,11 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
   };
 
   const currentRegisterObj = registers.find(r => r.id === selectedRegisterId) || registers[0] || cashShiftService.getCurrentRegister();
+  const dailyCashSupported = dailyCashService.supportsRemoteTenant(tenant.id);
+  const dailySession = dailyCashStatus?.session || null;
+  const canOpenDailyCash = Boolean(dailyCashStatus && (
+    !dailySession || (dailySession.status === 'CLOSED' && dailySession.businessDate !== dailyCashStatus.currentBusinessDate)
+  ));
 
   return (
     <div onClick={onClose} className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-stone-950/70 backdrop-blur-md animate-in fade-in duration-200">
@@ -561,7 +715,7 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
                   </span>
                 ) : (
                   <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-stone-200 text-stone-700 border border-stone-300">
-                    Caja Cerrada
+                    Turno cerrado
                   </span>
                 )}
               </div>
@@ -646,7 +800,7 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
             }`}
           >
             <Clock className="w-4 h-4 text-[#588157]" />
-            <span>{activeShift ? 'Resumen del Turno' : 'Apertura de Caja'}</span>
+            <span>{activeShift ? 'Resumen del Turno' : 'Apertura de Turno'}</span>
           </button>
 
           <button
@@ -682,7 +836,7 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
             }`}
           >
             <LockKeyhole className="w-3.5 h-3.5" />
-            <span>Cerrar Turno & Caja</span>
+            <span>Cerrar turno</span>
           </button>
 
           <button
@@ -727,7 +881,66 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
 
         {/* Modal Body */}
         <div className="p-6 overflow-y-auto flex-1">
-          
+
+          {activeTab === 'status' && dailyCashSupported && (
+            <section className="max-w-xl mx-auto mb-6 p-4 sm:p-5 rounded-2xl border border-emerald-200 bg-emerald-50/60 space-y-3" aria-label="Control de caja diaria">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-black text-stone-900">Caja diaria · {currentRegisterObj?.name || 'Caja'}</h3>
+                  <p className="text-[11px] text-stone-600 mt-1">Se abre y se cierra por separado del turno. Si cruza medianoche, la sesión sigue abierta.</p>
+                </div>
+                <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${dailySession?.status === 'OPEN' ? 'bg-emerald-100 text-emerald-800 border-emerald-300' : 'bg-white text-stone-600 border-stone-200'}`}>
+                  {dailyCashLoading && !dailyCashStatus ? 'Consultando…' : dailySession?.status === 'OPEN' ? 'Abierta' : dailySession?.status === 'CLOSED' ? 'Cerrada' : 'Sin abrir'}
+                </span>
+              </div>
+
+              {dailySession?.status === 'OPEN' && (
+                <p className="text-xs text-stone-700">
+                  Abierta para la fecha comercial <strong>{dailySession.businessDate}</strong> desde{' '}
+                  {new Date(dailySession.openedAt).toLocaleString('es-CR', { timeZone: dailySession.timezone, dateStyle: 'short', timeStyle: 'short' })}.
+                  {!dailySession.canClose && <span className="block mt-1 text-amber-800">Solo la persona que abrió esta sesión puede cerrarla.</span>}
+                  {activeShift && <span className="block mt-1 text-amber-800">Cierra primero el turno activo; la caja diaria permanece abierta.</span>}
+                </p>
+              )}
+              {dailySession?.status === 'CLOSED' && dailyCashStatus && (
+                <p className="text-xs text-stone-700">
+                  La última sesión corresponde al {dailySession.businessDate} y se cerró a las{' '}
+                  {dailySession.closedAt ? new Date(dailySession.closedAt).toLocaleTimeString('es-CR', { timeZone: dailySession.timezone, hour: '2-digit', minute: '2-digit' }) : 'hora confirmada por el servidor'}.
+                  {dailySession.businessDate === dailyCashStatus.currentBusinessDate
+                    ? ' La fecha comercial de hoy ya tiene cierre.'
+                    : ' Puedes abrir una nueva sesión para la fecha comercial actual.'}
+                </p>
+              )}
+              {!dailySession && dailyCashStatus && (
+                <p className="text-xs text-stone-700">No hay una sesión diaria abierta para esta caja en la fecha comercial {dailyCashStatus.currentBusinessDate}.</p>
+              )}
+              {dailyCashError && <p role="alert" className="text-xs font-semibold text-rose-700">{dailyCashError}</p>}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {dailySession?.status === 'OPEN' ? (
+                  <button
+                    type="button"
+                    onClick={handleRequestCloseDailyCash}
+                    disabled={dailyCashBusy || dailyCashLoading || !dailySession.canClose || Boolean(activeShift)}
+                    className="px-4 py-2 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-bold disabled:bg-stone-300 disabled:text-stone-600 disabled:cursor-not-allowed"
+                  >
+                    {dailyCashBusy ? 'Cerrando…' : 'Cerrar caja'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleOpenDailyCash}
+                    disabled={dailyCashBusy || dailyCashLoading || !canOpenDailyCash || Boolean(activeShift)}
+                    className="px-4 py-2 rounded-xl bg-[#588157] hover:bg-[#476946] text-white text-xs font-bold disabled:bg-stone-300 disabled:text-stone-600 disabled:cursor-not-allowed"
+                  >
+                    {dailyCashBusy ? 'Abriendo…' : 'Abrir caja'}
+                  </button>
+                )}
+                {dailyCashLoading && <span className="text-[11px] text-stone-500">Sincronizando estado con el servidor…</span>}
+              </div>
+            </section>
+          )}
+
           {/* ======================================================== */}
           {/* STATE A: TAB STATUS WITH NO SHIFT OPEN -> APERTURA FORM  */}
           {/* ======================================================== */}
@@ -936,13 +1149,20 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
                   </div>
                 )}
 
+                {dailyCashSupported && dailySession?.status !== 'OPEN' && (
+                  <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                    Abre primero la caja diaria; luego podrás iniciar el turno de esta caja.
+                  </p>
+                )}
+
                 <button
                   type="button"
                   onClick={handleOpenShiftSubmit}
-                  className="w-full py-3.5 bg-stone-900 hover:bg-stone-800 text-white font-bold rounded-2xl shadow-md transition-all flex items-center justify-center gap-2 text-sm"
+                  disabled={openingShiftBusy || (dailyCashSupported && dailySession?.status !== 'OPEN')}
+                  className="w-full py-3.5 bg-stone-900 hover:bg-stone-800 text-white font-bold rounded-2xl shadow-md transition-all flex items-center justify-center gap-2 text-sm disabled:bg-stone-400 disabled:cursor-not-allowed"
                 >
                   <CheckCircle2 className="w-4 h-4 text-[#a9b994]" />
-                  <span>Abrir turno</span>
+                  <span>{openingShiftBusy ? 'Abriendo turno…' : 'Abrir turno'}</span>
                 </button>
 
               </form>
@@ -992,7 +1212,7 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
                     className="px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-stone-950 text-xs font-black rounded-xl transition-all shadow-md flex items-center gap-1.5 cursor-pointer ring-2 ring-amber-300/80"
                   >
                     <LockKeyhole className="w-3.5 h-3.5 text-stone-950" />
-                    <span>Cerrar Turno y Caja</span>
+                    <span>Cerrar turno</span>
                   </button>
                 </div>
               </div>
@@ -1495,10 +1715,11 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
               <button
                 type="button"
                 onClick={handleFinalizeShiftClosing}
-                className="w-full py-4 bg-stone-900 hover:bg-stone-800 text-white font-black rounded-2xl shadow-lg transition-all flex items-center justify-center gap-2 text-sm"
+                disabled={closingShiftBusy}
+                className="w-full py-4 bg-stone-900 hover:bg-stone-800 text-white font-black rounded-2xl shadow-lg transition-all flex items-center justify-center gap-2 text-sm disabled:bg-stone-400 disabled:cursor-not-allowed"
               >
                 <CheckCircle2 className="w-5 h-5 text-[#a9b994]" />
-                <span>Finalizar Turno y Generar Reporte Z</span>
+                <span>{closingShiftBusy ? 'Confirmando cierre en servidor…' : 'Finalizar turno y generar Reporte Z'}</span>
               </button>
 
             </div>

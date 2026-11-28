@@ -17,6 +17,7 @@ import { generateHaciendaXmlV44, downloadXmlFile, buildClaveYConsecutivo, reserv
 import { cashShiftService } from '../services/cashShiftService';
 import { haciendaService } from '../services/haciendaService';
 import { inventoryService } from '../services/inventoryService';
+import { employeeCreditService } from '../services/employeeCreditService';
 import { printerService } from '../services/printerService';
 import { getTenantItem } from '../services/tenantStorage';
 import { localDB } from '../services/db';
@@ -191,7 +192,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         return singleCashUsdInCrc >= total;
       }
       if (singleMethod === 'Crédito Funcionario') {
-        return selectedEmployeeId !== '';
+        return staffList.some(staff => staff.id === selectedEmployeeId);
       }
       return true;
     } else {
@@ -259,6 +260,27 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
     
     // Si NO es crédito de funcionario, afecta la caja
     const isCreditoFuncionario = paymentMode === 'single' && singleMethod === 'Crédito Funcionario';
+    const creditEmployee = isCreditoFuncionario
+      ? staffList.find(staff => staff.id === selectedEmployeeId)
+      : undefined;
+    const paymentOperationId = `sale:${tenant.id}:${generatedClave}:payment`;
+    const employeeCredit = creditEmployee ? {
+      employeeId: creditEmployee.id,
+      employeeName: creditEmployee.name,
+      idempotencyKey: `credit:${paymentOperationId}`
+    } : undefined;
+
+    if (employeeCredit) {
+      employeeCreditService.recordCharge({
+        tenantId: tenant.id,
+        employeeId: employeeCredit.employeeId,
+        employeeName: employeeCredit.employeeName,
+        amount: total,
+        orderNumber: table.activeOrder?.orderNumber,
+        invoiceClave: generatedClave,
+        idempotencyKey: employeeCredit.idempotencyKey
+      });
+    }
     
     if (!isCreditoFuncionario) {
       if (paymentMode === 'single') {
@@ -342,7 +364,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
 
     const shouldQueueInvoice = isOffline || isSimplified || !emitToHacienda;
     const inventoryItems = items.map(item => ({
-      menuItemId: item.id,
+      menuItemId: item.menuItemId,
       name: item.name,
       quantity: item.quantity
     }));
@@ -359,6 +381,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         orderNumber: table.activeOrder?.orderNumber,
         tableNumber: table.number,
         payments: paymentRows,
+        employeeCredit,
         total,
         currency: 'CRC',
         occurredAt: emissionDate.toISOString()
@@ -424,10 +447,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
 
     // Deduct ingredients from inventory
     try {
-      inventoryService.deductItemsStock(
-        items.map(it => ({ name: it.name, quantity: it.quantity })),
-        `VENTA-${generatedConsecutivo || 'POS'}`
-      );
+      inventoryService.deductItemsStock(inventoryItems, `VENTA-${generatedConsecutivo || 'POS'}`);
     } catch (e) {
       console.warn('Error al descontar inventario en pago rápido:', e);
     }
@@ -542,7 +562,9 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
                 <div>Consecutivo: {consecutivo}</div>
                 <div>Fecha: {new Date().toLocaleDateString('es-CR')} {new Date().toLocaleTimeString('es-CR', { hour: '2-digit', minute: '2-digit' })}</div>
                 <div>Mesa: {table.name}</div>
-                <div>Cliente: Cliente General Contado</div>
+                <div>Cliente: {paymentMode === 'single' && singleMethod === 'Crédito Funcionario'
+                  ? staffList.find(staff => staff.id === selectedEmployeeId)?.name || 'Colaborador'
+                  : 'Cliente General Contado'}</div>
               </div>
 
               {/* Items List */}
@@ -588,7 +610,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
                   <span>₡{servicio10.toLocaleString()}</span>
                 </div>
                 <div className="flex justify-between font-black text-sm pt-1 border-t border-dashed border-stone-400">
-                  <span>TOTAL PAGADO:</span>
+                  <span>{paymentMode === 'single' && singleMethod === 'Crédito Funcionario' ? 'TOTAL A CRÉDITO:' : 'TOTAL PAGADO:'}</span>
                   <span>₡{total.toLocaleString()}</span>
                 </div>
               </div>

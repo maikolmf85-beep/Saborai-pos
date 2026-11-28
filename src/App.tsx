@@ -35,7 +35,7 @@ import { SaboraiSubscription } from './components/WelcomeGate';
 import { initialTenant, initialTables, sampleMenuItems } from './data/mockData';
 import { Table, TenantInfo, SubscriptionPlan, SubscriptionStatus, UserProfile, MenuItem, KDSOrder } from './types';
 import { localDB } from './services/db';
-import { posCloudService, SaleCloudPayload, salePaymentOperationId } from './services/posCloudService';
+import { posCloudService, PosCloudSyncError, SaleCloudPayload, salePaymentOperationId } from './services/posCloudService';
 import { employeeCreditService } from './services/employeeCreditService';
 import { createEmployeeSession, fetchEmployeeRoster, syncEmployeeRoster, withoutEmployeePin } from './services/employeeSessionService';
 import { soundService } from './services/soundEffects';
@@ -45,10 +45,12 @@ import { nyzaSelfHealing } from './services/nyzaSelfHealingService';
 import { validateNyzaAction } from './services/nyzaActionValidation';
 import { runTenantBoundToolSequence } from './services/nyzaToolSequence';
 import { getTenantItem, hasTenantItem, migrateLegacyDataToTenant, setActiveTenantId, setTenantItem, startCleanDemoSession } from './services/tenantStorage';
-import { isCloudTenantUuid, projectTableLayout, readTableLayout, seedTableLayoutIfMissing, subscribeToTableLayout, tableLayoutSignature, upsertTableLayout, validateTableLayout, TableLayoutItem } from './services/tableLayoutCloudService';
-import { mergeConcurrentTableLayouts } from './services/tableLayoutConcurrency';
+import { isCloudTenantUuid, projectTableLayout, tableLayoutSignature, TableLayoutItem } from './services/tableLayoutCloudService';
+import { mergeConcurrentTableLayouts, mergeConcurrentTenantZones } from './services/tableLayoutConcurrency';
+import { BranchFloorplanRecord, persistBranchFloorplan, readBranchFloorplan, subscribeToBranchFloorplan } from './services/branchFloorplanService';
 import { normalizeTenantZones, persistTenantZones, resolveTenantZones } from './services/tenantZones';
 import { readTableSnapshot } from './services/tableSync';
+import { getTransferableZonesForBranch, transferTableAccount } from './services/tableAccountTransfer';
 import { isReservationReminderDue } from './services/tableReservationLogic';
 import { loadTableReservations, subscribeToTableReservations } from './services/tableReservationService';
 import { supabaseClient } from './lib/supabaseClient';
@@ -77,16 +79,6 @@ function normalizeTablePositions(tables: Table[]): Table[] {
     x: Number.isFinite(table.x) ? Math.max(0, Math.min(100, table.x)) : (columns === 1 ? 50 : 15 + (index % columns) * (70 / (columns - 1))),
     y: Number.isFinite(table.y) ? Math.max(0, Math.min(100, table.y)) : 20 + (Math.floor(index / columns) % 4) * 18
   }));
-}
-
-function tablesWithoutLocalLayout(tables: Table[]): Table[] {
-  return tables.map(table => {
-    const cached = { ...table } as Partial<Table>;
-    delete cached.x;
-    delete cached.y;
-    delete cached.rotation;
-    return cached as Table;
-  });
 }
 
 function migrateLegacyTablePositions(tables: Table[], tenantId: string): Table[] {
@@ -174,7 +166,13 @@ function syncTenantZonesWithServer(zones: string[]): Promise<string[]> {
     return Promise.reject(error);
   }
 }
-
+function branchTablesCacheKey(branchId: string): string { return `branch_tables_${branchId}`; }
+function branchZonesCacheKey(branchId: string): string { return `branch_zones_${branchId}`; }
+function branchFloorplanBaseCacheKey(branchId: string): string { return `branch_floorplan_base_${branchId}`; }
+function getActiveBranchId(): string | undefined {
+  const branchId = cashShiftService.getCurrentRegister().branchId;
+  return typeof branchId === 'string' && branchId ? branchId : undefined;
+}
 export function App() {
   const [resetToken, setResetToken] = useState<string | null>(() => 
     new URLSearchParams(window.location.search).get('resetToken')
@@ -206,10 +204,11 @@ export function App() {
       const savedZones = getTenantItem<string[]>('zones');
       if (saved) {
         const parsed = JSON.parse(saved);
+        const cloudTenant = isCloudTenantUuid(parsed.id);
         return {
           ...initialTenant,
           ...parsed,
-          zones: Array.isArray(savedZones) ? savedZones : (parsed.zones || []),
+          zones: cloudTenant ? [] : Array.isArray(savedZones) ? savedZones : (parsed.zones || []),
           taxRegime: parsed.taxRegime || 'TRADITIONAL',
           includeService10ByDefault: parsed.includeService10ByDefault ?? true,
           haciendaConfig: { ...(parsed.haciendaConfig || {}), ...(savedHaciendaConfig || {}) }
@@ -318,25 +317,44 @@ export function App() {
   const broadcastKdsOrdersRef = useRef<((orders: KDSOrder[]) => void) | null>(null);
 
   const handleUpdateTenant = (updated: TenantInfo, skipBroadcast = false) => {
-    const shouldPersistZones = !skipBroadcast
-      && JSON.stringify(normalizeTenantZones(updated.zones)) !== JSON.stringify(normalizeTenantZones(tenant.zones));
-    activeTenantIdRef.current = updated.id;
-    setTenant(updated);
-    setActiveTenantId(updated.id);
+    const branchScopedCloud = isCloudTenantUuid(updated.id);
+    const branchId = branchScopedCloud ? getActiveBranchId() : undefined;
+    const requestedZonesChanged = JSON.stringify(normalizeTenantZones(updated.zones))
+      !== JSON.stringify(normalizeTenantZones(tenant.zones));
+    const safeUpdated = branchScopedCloud && !branchId && requestedZonesChanged
+      ? { ...updated, zones: [] }
+      : updated;
+    const shouldPersistZones = !skipBroadcast && !branchScopedCloud && requestedZonesChanged;
+    if (branchScopedCloud && !branchId && requestedZonesChanged) {
+      addNotification({
+        id: `zones_no_branch_${Date.now()}`,
+        type: 'SYNC_ERROR',
+        title: 'No hay sucursal activa',
+        message: 'Selecciona una caja de la sucursal antes de modificar sus salones.',
+        timestamp: new Date()
+      });
+    }
+    activeTenantIdRef.current = safeUpdated.id;
+    setTenant(safeUpdated);
+    setActiveTenantId(safeUpdated.id);
     if (!skipBroadcast && broadcastTenantRef.current) {
-      broadcastTenantRef.current(updated);
+      broadcastTenantRef.current(safeUpdated);
     }
     try {
-      localStorage.setItem('saborai_tenant', JSON.stringify(updated));
+      const storedTenant = branchScopedCloud ? { ...safeUpdated, zones: [] } : safeUpdated;
+      localStorage.setItem('saborai_tenant', JSON.stringify(storedTenant));
       // Persistir también en el almacenamiento aislado por tenant. El perfil
       // contiene los salones y categorías, que deben sobrevivir al logout y
       // no depender únicamente del estado global de la sesión.
-      setTenantItem('tenant_profile', updated, updated.id);
-      setTenantItem('zones', updated.zones || [], updated.id);
+      setTenantItem('tenant_profile', storedTenant, safeUpdated.id);
+      setTenantItem('zones', branchScopedCloud ? [] : safeUpdated.zones || [], safeUpdated.id);
+      if (branchScopedCloud && branchId) {
+        setTenantItem(branchZonesCacheKey(branchId), normalizeTenantZones(safeUpdated.zones), safeUpdated.id);
+      }
       // Solo una edición local de la lista envía un PATCH; una hidratación remota
       // nunca reescribe una copia posiblemente obsoleta en el servidor.
       if (shouldPersistZones) {
-        void syncTenantZonesWithServer(updated.zones || []).catch(error => {
+        void syncTenantZonesWithServer(safeUpdated.zones || []).catch(error => {
           console.warn('[SaborAI] No se pudieron guardar los salones:', error);
           addNotification({
             id: `zones_sync_error_${Date.now()}`,
@@ -347,8 +365,8 @@ export function App() {
           });
         });
       }
-      if (updated.haciendaConfig) {
-        setTenantItem('hacienda_config', updated.haciendaConfig, updated.id);
+      if (safeUpdated.haciendaConfig) {
+        setTenantItem('hacienda_config', safeUpdated.haciendaConfig, safeUpdated.id);
       }
     } catch {}
   };
@@ -445,6 +463,7 @@ export function App() {
           };
           const savedHaciendaConfig = getTenantItem<any>('hacienda_config', data.tenant.id);
           const savedTenant = getTenantProfileWithLegacyFallback(data.tenant.id);
+          const cloudTenant = isCloudTenantUuid(data.tenant.id);
 
           const tenantObj: TenantInfo = {
             id: data.tenant.id,
@@ -461,7 +480,7 @@ export function App() {
             taxRegime: savedTenant?.taxRegime || 'TRADITIONAL',
             includeService10ByDefault: savedTenant?.includeService10ByDefault ?? true,
             haciendaConfig: savedTenant?.haciendaConfig || savedHaciendaConfig,
-            zones: resolveTenantZones(
+            zones: cloudTenant ? [] : resolveTenantZones(
               data.tenant.zones,
               getTenantItem<string[]>('zones', data.tenant.id) ?? savedTenant?.zones
             ),
@@ -481,7 +500,7 @@ export function App() {
           activeTenantIdRef.current = tenantObj.id;
           setTenant(tenantObj);
           setMenuItems(getTenantItem<MenuItem[]>('menu', tenantObj.id) || []);
-          setTables(normalizeTablePositions(getTenantItem<Table[]>('tables', tenantObj.id) || []));
+          setTables(cloudTenant ? [] : normalizeTablePositions(getTenantItem<Table[]>('tables', tenantObj.id) || []));
           const cachedStaff = getTenantItem<UserProfile[]>('staff', tenantObj.id) || [effectiveUser];
           const effectiveStaff = data.employeeSession ? redactEmployeePins(cachedStaff) : cachedStaff;
           setStaffList(effectiveStaff);
@@ -490,9 +509,10 @@ export function App() {
           persistSubscription(sub, tenantObj.id);
           try {
             localStorage.setItem('saborai_user', JSON.stringify(effectiveUser));
-            localStorage.setItem('saborai_tenant', JSON.stringify(tenantObj));
-            setTenantItem('tenant_profile', tenantObj, tenantObj.id);
-            setTenantItem('zones', tenantObj.zones || [], tenantObj.id);
+            const storedTenant = cloudTenant ? { ...tenantObj, zones: [] } : tenantObj;
+            localStorage.setItem('saborai_tenant', JSON.stringify(storedTenant));
+            setTenantItem('tenant_profile', storedTenant, tenantObj.id);
+            setTenantItem('zones', cloudTenant ? [] : tenantObj.zones || [], tenantObj.id);
           } catch {}
         } else {
           // Token invalid or expired
@@ -554,6 +574,7 @@ export function App() {
   }, []);
 
   const [tables, setTables] = useState<Table[]>(() => {
+    if (isCloudTenantUuid(tenant.id)) return [];
     try {
       const scoped = getTenantItem<Table[]>('tables');
       if (Array.isArray(scoped)) return normalizeTablePositions(scoped);
@@ -561,27 +582,42 @@ export function App() {
     return normalizeTablePositions(initialTables);
   });
   const tablesRef = useRef<Table[]>(tables);
+  const pendingTableAccountTransferRef = useRef<{ signature: string; operationId: string } | null>(null);
   useEffect(() => {
     tablesRef.current = tables;
   }, [tables]);
   const tableLayoutSyncRef = useRef<{
     tenantId: string;
+    branchId: string | null;
     ready: boolean;
     signature: string;
     remoteUpdatedAt: string | null;
     remoteLayout: TableLayoutItem[] | null;
-  }>({ tenantId: '', ready: false, signature: '', remoteUpdatedAt: null, remoteLayout: null });
-  const offlineSnapshotBaseRef = useRef<{ tenantId: string; layout: TableLayoutItem[] } | null>(null);
+  }>({ tenantId: '', branchId: null, ready: false, signature: '', remoteUpdatedAt: null, remoteLayout: null });
+  const branchFloorplanSyncRef = useRef<{
+    tenantId: string;
+    branchId: string | null;
+    ready: boolean;
+    record: BranchFloorplanRecord | null;
+  }>({ tenantId: '', branchId: null, ready: false, record: null });
+  const activeFloorplanBranchRef = useRef<{ tenantId: string; branchId: string | null }>({ tenantId: '', branchId: null });
+  const [branchSyncRevision, setBranchSyncRevision] = useState(0);
   const layoutWriteTimerRef = useRef<number | null>(null);
   const pendingLayoutSignatureRef = useRef<string | null>(null);
   const layoutRetryAttemptsRef = useRef(0);
 
   const handleUpdateTables = (updatedTables: Table[], skipBroadcast = false) => {
+    if (isCloudTenantUuid(tenant.id)) {
+      const branchId = getActiveBranchId();
+      const branchState = branchFloorplanSyncRef.current;
+      if (!branchId || branchState.tenantId !== tenant.id || branchState.branchId !== branchId || !branchState.ready) return;
+    }
     let nextTables = updatedTables;
     if (skipBroadcast) {
       const currentById = new Map(tablesRef.current.map(table => [table.id, table]));
       const syncState = tableLayoutSyncRef.current;
-      if (syncState.tenantId === tenant.id && syncState.remoteLayout) {
+      const activeBranchId = isCloudTenantUuid(tenant.id) ? getActiveBranchId() || null : null;
+      if (syncState.tenantId === tenant.id && syncState.branchId === activeBranchId && syncState.remoteLayout) {
         // The incoming snapshot owns membership and operational fields; Supabase
         // contributes geometry only for IDs that still exist in that snapshot.
         const remoteById = new Map(syncState.remoteLayout.map(item => [item.id, item]));
@@ -600,7 +636,7 @@ export function App() {
             : incoming;
         });
       }
-      if (syncState.tenantId === tenant.id) {
+      if (syncState.tenantId === tenant.id && syncState.branchId === activeBranchId) {
         // Broadcast/realtime hydration is not a local edit and must never echo to the DB.
         syncState.signature = tableLayoutSignature(projectTableLayout(nextTables));
       }
@@ -609,12 +645,42 @@ export function App() {
     setTables(nextTables);
     if (!skipBroadcast) broadcastTables(nextTables);
     try {
-      const useCentralLayout = Boolean(supabaseClient && isCloudTenantUuid(tenant.id));
-      setTenantItem('tables', useCentralLayout ? tablesWithoutLocalLayout(nextTables) : nextTables, tenant.id);
+      if (isCloudTenantUuid(tenant.id)) {
+        const branchId = getActiveBranchId();
+        if (branchId) setTenantItem(branchTablesCacheKey(branchId), nextTables, tenant.id);
+      } else {
+        setTenantItem('tables', nextTables, tenant.id);
+      }
     } catch {}
   };
 
-  const [shiftsVersion, setShiftsVersion] = useState(0);
+  const [, setShiftsVersion] = useState(0);
+  const branchScopedCloud = isCloudTenantUuid(tenant.id);
+  const activeBranchId = branchScopedCloud ? getActiveBranchId() : undefined;
+  const [branchFloorplanReadyState, setBranchFloorplanReadyState] = useState(() => ({
+    tenantId: tenant.id,
+    branchId: activeBranchId || null,
+    ready: !branchScopedCloud
+  }));
+  const branchFloorplanReady = !branchScopedCloud || Boolean(activeBranchId
+    && branchFloorplanReadyState.tenantId === tenant.id
+    && branchFloorplanReadyState.branchId === activeBranchId
+    && branchFloorplanReadyState.ready);
+
+  useEffect(() => {
+    const handleCashControlUpdate = (event: Event) => {
+      const tenantId = (event as CustomEvent<{ tenantId?: string }>).detail?.tenantId;
+      if (tenantId && String(tenantId) !== String(tenant.id)) return;
+      setBranchFloorplanReadyState({
+        tenantId: tenant.id,
+        branchId: isCloudTenantUuid(tenant.id) ? getActiveBranchId() || null : null,
+        ready: false
+      });
+      setShiftsVersion(version => version + 1);
+    };
+    window.addEventListener('saborai_cash_control_updated', handleCashControlUpdate);
+    return () => window.removeEventListener('saborai_cash_control_updated', handleCashControlUpdate);
+  }, [tenant.id]);
 
   // Cada sesión usa su propio espacio operativo. Al cambiar de tenant se
   // descarta el estado en memoria anterior y se carga únicamente el nuevo.
@@ -666,13 +732,16 @@ export function App() {
     handleUpdateStaff,
     () => ({
       shiftsMap: cashShiftService.getAllActiveShiftsMap(),
-      tables,
+      branchId: branchFloorplanReady ? activeBranchId : undefined,
+      branchReady: branchFloorplanReady,
+      tables: branchFloorplanReady ? tables : [],
       kdsOrders,
       menuItems,
       tenant,
       staff: staffList,
       hasLocalData: hasTenantItem('menu', tenant.id) || hasTenantItem('tables', tenant.id) || Object.keys(cashShiftService.getAllActiveShiftsMap()).length > 0 || hasTenantItem('tenant_profile', tenant.id)
-    })
+    }),
+    { enabled: branchScopedCloud, branchId: activeBranchId, ready: branchFloorplanReady }
   );
 
   useEffect(() => {
@@ -681,199 +750,241 @@ export function App() {
     broadcastKdsOrdersRef.current = broadcastKdsOrders;
   }, [broadcastTenant, broadcastStaff, broadcastKdsOrders]);
 
-  // The layout row is the cloud authority when present. Operational state
-  // (status/activeOrder) is always kept from the current device's tables.
+  // Los tenants cloud usan exclusivamente el plano vinculado a la sucursal terminal activa.
   useEffect(() => {
     const tenantId = tenant.id;
+    const branchId = branchScopedCloud ? activeBranchId || null : null;
     let cancelled = false;
+    const previousBranch = activeFloorplanBranchRef.current;
+    if (previousBranch.tenantId === tenantId && previousBranch.branchId
+      && previousBranch.branchId !== branchId) {
+      try {
+        setTenantItem(branchTablesCacheKey(previousBranch.branchId), tablesRef.current, tenantId);
+      } catch {}
+    }
+    activeFloorplanBranchRef.current = { tenantId, branchId };
+
     const syncState = {
       tenantId,
+      branchId,
       ready: false,
       signature: tableLayoutSignature(projectTableLayout(tablesRef.current)),
       remoteUpdatedAt: null as string | null,
       remoteLayout: null as TableLayoutItem[] | null
     };
     tableLayoutSyncRef.current = syncState;
-    offlineSnapshotBaseRef.current = null;
+    branchFloorplanSyncRef.current = { tenantId, branchId, ready: false, record: null };
     if (layoutWriteTimerRef.current !== null) window.clearTimeout(layoutWriteTimerRef.current);
     layoutWriteTimerRef.current = null;
     pendingLayoutSignatureRef.current = null;
     layoutRetryAttemptsRef.current = 0;
 
-    const legacyTables = migrateLegacyTablePositions(tablesRef.current, tenantId);
-    const legacySignature = tableLayoutSignature(projectTableLayout(legacyTables));
-    if (legacySignature !== syncState.signature) {
-      tablesRef.current = legacyTables;
-      syncState.signature = legacySignature;
-      setTables(legacyTables);
-    }
-
-    const applyRemoteLayout = (record: { layout: TableLayoutItem[]; updatedAt: string | null }) => {
-      if (cancelled || tableLayoutSyncRef.current !== syncState) return;
-      const incomingTime = record.updatedAt ? Date.parse(record.updatedAt) : 0;
-      const acceptedTime = syncState.remoteUpdatedAt ? Date.parse(syncState.remoteUpdatedAt) : 0;
-      if (syncState.remoteUpdatedAt && incomingTime < acceptedTime) return;
-      const currentLayout = projectTableLayout(tablesRef.current);
-      const currentSignature = tableLayoutSignature(currentLayout);
-      const offlineBase = offlineSnapshotBaseRef.current?.tenantId === tenantId
-        ? offlineSnapshotBaseRef.current.layout
-        : null;
-      const knownBase = syncState.remoteLayout ?? offlineBase;
-      const hasLocalChanges = knownBase !== null
-        && currentSignature !== tableLayoutSignature(knownBase);
-      const resolvedLayout = hasLocalChanges
-        ? mergeConcurrentTableLayouts(knownBase || [], currentLayout, record.layout)
-        : record.layout;
-      if (offlineBase) offlineSnapshotBaseRef.current = null;
-      syncState.remoteUpdatedAt = record.updatedAt || syncState.remoteUpdatedAt;
-      syncState.remoteLayout = record.layout;
-      clearLegacyTablePositions(tenantId);
-      const next = mergeCloudLayoutIntoTables(tablesRef.current, resolvedLayout);
-      const signature = tableLayoutSignature(projectTableLayout(next));
-      // La firma remota sirve como base para que el efecto de escritura vuelva
-      // a persistir únicamente las ediciones locales no conflictivas.
-      syncState.signature = tableLayoutSignature(record.layout);
+    if (!branchScopedCloud) {
+      const localTables = migrateLegacyTablePositions(tablesRef.current, tenantId);
+      syncState.signature = tableLayoutSignature(projectTableLayout(localTables));
       syncState.ready = true;
-      if (layoutWriteTimerRef.current !== null) window.clearTimeout(layoutWriteTimerRef.current);
-      layoutWriteTimerRef.current = null;
-      pendingLayoutSignatureRef.current = null;
-      layoutRetryAttemptsRef.current = 0;
-      if (hasLocalChanges || signature !== currentSignature) {
-        tablesRef.current = next;
-        setTables(next);
-      }
-    };
-
-    if (!isCloudTenantUuid(tenantId)) {
-      // Demo/local tenants (including tenant_demo_*) remain entirely local.
-      syncState.ready = true;
-      setTenantItem('tables', legacyTables, tenantId);
+      branchFloorplanSyncRef.current.ready = true;
+      tablesRef.current = localTables;
+      setTables(localTables);
+      setTenantItem('tables', localTables, tenantId);
       clearLegacyTablePositions(tenantId);
       return () => { cancelled = true; };
     }
 
-    const unsubscribe = subscribeToTableLayout(tenantId, applyRemoteLayout);
-    void (async () => {
-      const initial = await readTableLayout(tenantId);
-      if (cancelled || tableLayoutSyncRef.current !== syncState) return;
-      if (!initial.available) {
-        // Supabase is optional, offline, or the migration is not installed.
-        syncState.ready = true;
-        syncState.signature = tableLayoutSignature(projectTableLayout(tablesRef.current));
-        return;
-      }
-      if (initial.exists && initial.record) {
-        const incomingTime = initial.record.updatedAt ? Date.parse(initial.record.updatedAt) : 0;
-        const listenerTime = syncState.remoteUpdatedAt ? Date.parse(syncState.remoteUpdatedAt) : 0;
-        if (!syncState.remoteUpdatedAt || incomingTime >= listenerTime) applyRemoteLayout(initial.record);
-        else syncState.ready = true;
-        return;
-      }
+    if (!branchId) {
+      syncState.signature = tableLayoutSignature([]);
+      syncState.ready = true;
+      branchFloorplanSyncRef.current.ready = true;
+      tablesRef.current = [];
+      setTables([]);
+      setTenant(previous => previous.id === tenantId && (previous.zones || []).length
+        ? { ...previous, zones: [] }
+        : previous);
+      return () => { cancelled = true; };
+    }
 
-      // Re-check/insert-on-conflict ensures a concurrent device's plan wins;
-      // use the latest local snapshot only when the tenant has no cloud row.
-      const seeded = await seedTableLayoutIfMissing(
-        tenantId,
-        projectTableLayout(tablesRef.current)
-      );
-      if (cancelled || tableLayoutSyncRef.current !== syncState) return;
-      if (seeded.available && seeded.exists && seeded.record) {
-        const incomingTime = seeded.record.updatedAt ? Date.parse(seeded.record.updatedAt) : 0;
-        const listenerTime = syncState.remoteUpdatedAt ? Date.parse(syncState.remoteUpdatedAt) : 0;
-        if (!syncState.remoteUpdatedAt || incomingTime >= listenerTime) applyRemoteLayout(seeded.record);
-        else syncState.ready = true;
-      } else {
-        syncState.ready = true;
-        syncState.signature = tableLayoutSignature(projectTableLayout(tablesRef.current));
+    const cachedTables = getTenantItem<Table[]>(branchTablesCacheKey(branchId), tenantId);
+    const localTables = Array.isArray(cachedTables) ? normalizeTablePositions(cachedTables) : [];
+    const cachedZones = getTenantItem<string[]>(branchZonesCacheKey(branchId), tenantId);
+    const localZones = normalizeTenantZones(cachedZones);
+    const cachedBase = getTenantItem<BranchFloorplanRecord>(branchFloorplanBaseCacheKey(branchId), tenantId);
+    tablesRef.current = localTables;
+    setTables(localTables);
+    setTenant(previous => previous.id === tenantId
+      ? { ...previous, zones: localZones }
+      : previous);
+    syncState.remoteLayout = cachedBase?.branchId === branchId ? cachedBase.layout : null;
+    syncState.remoteUpdatedAt = cachedBase?.branchId === branchId ? cachedBase.updatedAt : null;
+    syncState.signature = tableLayoutSignature(syncState.remoteLayout || []);
+    branchFloorplanSyncRef.current.record = cachedBase?.branchId === branchId ? cachedBase : null;
+
+    const applyRemoteRecord = (record: BranchFloorplanRecord) => {
+      if (cancelled || tableLayoutSyncRef.current !== syncState || record.branchId !== branchId) return;
+      const currentRecord = branchFloorplanSyncRef.current.record;
+      if (currentRecord?.updatedAt && record.updatedAt) {
+        const incomingTime = Date.parse(record.updatedAt);
+        const currentTime = Date.parse(currentRecord.updatedAt);
+        if (Number.isFinite(incomingTime) && Number.isFinite(currentTime) && incomingTime < currentTime) return;
       }
-    })();
+      const currentLayout = projectTableLayout(tablesRef.current);
+      const currentZones = normalizeTenantZones(getTenantItem<string[]>(branchZonesCacheKey(branchId), tenantId));
+      const base = currentRecord;
+      const seedBranchCache = !base && !record.updatedAt && record.layout.length === 0
+        && record.zones.length === 0 && (currentLayout.length > 0 || currentZones.length > 0);
+      const resolvedLayout = base
+        ? mergeConcurrentTableLayouts(base.layout, currentLayout, record.layout)
+        : seedBranchCache ? currentLayout : record.layout;
+      const resolvedZones = base
+        ? mergeConcurrentTenantZones(base.zones, currentZones, record.zones)
+        : seedBranchCache ? currentZones : record.zones;
+      const nextTables = mergeCloudLayoutIntoTables(tablesRef.current, resolvedLayout);
+
+      if (layoutWriteTimerRef.current !== null) window.clearTimeout(layoutWriteTimerRef.current);
+      layoutWriteTimerRef.current = null;
+      pendingLayoutSignatureRef.current = null;
+      layoutRetryAttemptsRef.current = 0;
+      branchFloorplanSyncRef.current = { tenantId, branchId, ready: true, record };
+      setBranchFloorplanReadyState({ tenantId, branchId, ready: true });
+      syncState.remoteUpdatedAt = record.updatedAt;
+      syncState.remoteLayout = record.layout;
+      syncState.signature = tableLayoutSignature(record.layout);
+      syncState.ready = true;
+      try {
+        setTenantItem(branchFloorplanBaseCacheKey(branchId), record, tenantId);
+        setTenantItem(branchTablesCacheKey(branchId), nextTables, tenantId);
+        setTenantItem(branchZonesCacheKey(branchId), resolvedZones, tenantId);
+      } catch {}
+      if (tableLayoutSignature(projectTableLayout(tablesRef.current))
+        !== tableLayoutSignature(projectTableLayout(nextTables))) {
+        tablesRef.current = nextTables;
+        setTables(nextTables);
+      }
+      setTenant(previous => previous.id === tenantId
+        && JSON.stringify(normalizeTenantZones(previous.zones)) !== JSON.stringify(resolvedZones)
+        ? { ...previous, zones: resolvedZones }
+        : previous);
+      setBranchSyncRevision(revision => revision + 1);
+    };
+
+    const unsubscribe = subscribeToBranchFloorplan(tenantId, branchId, applyRemoteRecord, error => {
+      console.warn('[SaborAI] No se pudo refrescar el plano de la sucursal:', error);
+    });
+    void readBranchFloorplan(tenantId, branchId).then(applyRemoteRecord).catch(error => {
+      if (cancelled || tableLayoutSyncRef.current !== syncState) return;
+      console.warn('[SaborAI] No se pudo cargar el plano de la sucursal; se conserva la caché local:', error);
+      const fallbackRecord = cachedBase?.branchId === branchId
+        ? cachedBase
+        : { branchId, zones: [], layout: [], updatedAt: null };
+      branchFloorplanSyncRef.current = { tenantId, branchId, ready: true, record: fallbackRecord };
+      setBranchFloorplanReadyState({ tenantId, branchId, ready: true });
+      syncState.remoteLayout = fallbackRecord.layout;
+      syncState.remoteUpdatedAt = fallbackRecord.updatedAt;
+      syncState.signature = tableLayoutSignature(fallbackRecord.layout);
+      syncState.ready = true;
+      setBranchSyncRevision(revision => revision + 1);
+    });
+
     return () => {
       cancelled = true;
-      unsubscribe?.();
+      unsubscribe();
       if (layoutWriteTimerRef.current !== null) window.clearTimeout(layoutWriteTimerRef.current);
       layoutWriteTimerRef.current = null;
       pendingLayoutSignatureRef.current = null;
     };
-  }, [tenant.id]);
+  }, [tenant.id, branchScopedCloud, activeBranchId]);
 
-  // Persist only geometry changes; frequent order/status updates project to the
-  // same signature and therefore do not generate cloud writes.
+  // Guardar cambios de mesas y salones contra la versión de la misma sucursal.
   useEffect(() => {
+    if (!branchScopedCloud || !activeBranchId) return;
     const syncState = tableLayoutSyncRef.current;
-    if (syncState.tenantId !== tenant.id || !syncState.ready || !isCloudTenantUuid(tenant.id)) return;
+    const branchState = branchFloorplanSyncRef.current;
+    if (syncState.tenantId !== tenant.id || syncState.branchId !== activeBranchId || !syncState.ready
+      || branchState.tenantId !== tenant.id || branchState.branchId !== activeBranchId || !branchState.ready
+      || !branchState.record) return;
+
+    const zones = normalizeTenantZones(tenant.zones);
     const layout = projectTableLayout(tables);
-    const signature = tableLayoutSignature(layout);
-    if (signature === syncState.signature) {
+    const base = branchState.record;
+    const desiredSignature = JSON.stringify({ zones, layout });
+    if (JSON.stringify({ zones: base.zones, layout: base.layout }) === desiredSignature) {
       if (layoutWriteTimerRef.current !== null) window.clearTimeout(layoutWriteTimerRef.current);
       layoutWriteTimerRef.current = null;
       pendingLayoutSignatureRef.current = null;
       layoutRetryAttemptsRef.current = 0;
       return;
     }
-    // Don't restart a pending debounce for operational updates that leave the
-    // projected layout unchanged.
-    if (pendingLayoutSignatureRef.current === signature) return;
+    if (pendingLayoutSignatureRef.current === desiredSignature) return;
     if (layoutWriteTimerRef.current !== null) window.clearTimeout(layoutWriteTimerRef.current);
-    pendingLayoutSignatureRef.current = signature;
+    pendingLayoutSignatureRef.current = desiredSignature;
     layoutRetryAttemptsRef.current = 0;
-    layoutWriteTimerRef.current = window.setTimeout(() => {
+
+    const persist = async () => {
       layoutWriteTimerRef.current = null;
-      const persist = async () => {
-        const latestState = tableLayoutSyncRef.current;
-        const latestLayout = projectTableLayout(tablesRef.current);
-        if (latestState !== syncState || !latestState.ready || tableLayoutSignature(latestLayout) !== signature || pendingLayoutSignatureRef.current !== signature) return;
-        const saved = await upsertTableLayout(tenant.id, layout, latestState.remoteLayout || []);
-        if (latestState !== tableLayoutSyncRef.current) return;
-        if (saved) {
-          const savedSignature = tableLayoutSignature(saved.layout);
-          const pendingSignature = pendingLayoutSignatureRef.current;
-          latestState.signature = savedSignature;
-          latestState.remoteLayout = saved.layout;
-          latestState.remoteUpdatedAt = saved.updatedAt || latestState.remoteUpdatedAt;
-          layoutRetryAttemptsRef.current = 0;
-          if (pendingSignature === signature) {
-            pendingLayoutSignatureRef.current = null;
-            const current = tablesRef.current;
-            const reconciled = mergeCloudLayoutIntoTables(current, saved.layout);
-            if (tableLayoutSignature(projectTableLayout(reconciled)) !== tableLayoutSignature(projectTableLayout(current))) {
-              tablesRef.current = reconciled;
-              setTables(reconciled);
-              try {
-                const useCentralLayout = Boolean(supabaseClient && isCloudTenantUuid(tenant.id));
-                setTenantItem('tables', useCentralLayout ? tablesWithoutLocalLayout(reconciled) : reconciled, tenant.id);
-              } catch {}
-            }
-          } else if (!pendingSignature && tableLayoutSignature(projectTableLayout(tablesRef.current)) !== savedSignature) {
-            // Un evento Realtime pudo haber cancelado el debounce mientras este
-            // request estaba en vuelo; vuelve a evaluar el estado actual.
-            tablesRef.current = [...tablesRef.current];
-            setTables(tablesRef.current);
+      const latestState = tableLayoutSyncRef.current;
+      const latestBranchState = branchFloorplanSyncRef.current;
+      const latestZones = normalizeTenantZones(getTenantItem<string[]>(branchZonesCacheKey(activeBranchId), tenant.id)
+        ?? tenant.zones);
+      const latestLayout = projectTableLayout(tablesRef.current);
+      const latestSignature = JSON.stringify({ zones: latestZones, layout: latestLayout });
+      if (latestState !== syncState || latestBranchState !== branchState
+        || pendingLayoutSignatureRef.current !== desiredSignature) return;
+      try {
+        const saved = await persistBranchFloorplan(tenant.id, activeBranchId, latestBranchState.record || base, {
+          zones: latestZones,
+          layout: latestLayout
+        });
+        if (latestState !== tableLayoutSyncRef.current || latestBranchState !== branchFloorplanSyncRef.current) return;
+        latestBranchState.record = saved;
+        latestBranchState.ready = true;
+        latestState.remoteUpdatedAt = saved.updatedAt;
+        latestState.remoteLayout = saved.layout;
+        latestState.signature = tableLayoutSignature(saved.layout);
+        layoutRetryAttemptsRef.current = 0;
+        try {
+          setTenantItem(branchFloorplanBaseCacheKey(activeBranchId), saved, tenant.id);
+          setTenantItem(branchZonesCacheKey(activeBranchId), saved.zones, tenant.id);
+        } catch {}
+
+        if (pendingLayoutSignatureRef.current === desiredSignature && latestSignature === desiredSignature) {
+          pendingLayoutSignatureRef.current = null;
+          const reconciled = mergeCloudLayoutIntoTables(tablesRef.current, saved.layout);
+          if (tableLayoutSignature(projectTableLayout(reconciled)) !== tableLayoutSignature(projectTableLayout(tablesRef.current))) {
+            tablesRef.current = reconciled;
+            setTables(reconciled);
+            setTenantItem(branchTablesCacheKey(activeBranchId), reconciled, tenant.id);
           }
+          setTenant(previous => previous.id === tenant.id
+            && JSON.stringify(normalizeTenantZones(previous.zones)) !== JSON.stringify(saved.zones)
+            ? { ...previous, zones: saved.zones }
+            : previous);
           return;
         }
-        if (pendingLayoutSignatureRef.current !== signature) return;
-        // Retry with bounded backoff while this tenant remains open; IndexedDB
-        // also retains the latest offline snapshot for recovery after a reload.
+        // Un cambio local ocurrió mientras el CAS estaba en vuelo; re-evaluar contra la nueva base.
+        tablesRef.current = [...tablesRef.current];
+        setTables(tablesRef.current);
+      } catch (error) {
+        if (pendingLayoutSignatureRef.current !== desiredSignature) return;
         layoutRetryAttemptsRef.current += 1;
+        if (layoutRetryAttemptsRef.current === 1) {
+          addNotification({
+            id: `branch_floorplan_sync_error_${Date.now()}`,
+            type: 'SYNC_ERROR',
+            title: 'No se confirmó el plano de la sucursal',
+            message: 'Los cambios siguen guardados en este dispositivo y se reintentará la sincronización.',
+            timestamp: new Date()
+          });
+        }
+        console.warn('[SaborAI] No se pudo guardar el plano de la sucursal:', error);
         const retryDelay = Math.min(5_000 * layoutRetryAttemptsRef.current, 60_000);
-        layoutWriteTimerRef.current = window.setTimeout(() => {
-          layoutWriteTimerRef.current = null;
-          void persist();
-        }, retryDelay);
-      };
-      void persist();
-    }, 450);
-  }, [tables, tenant.id]);
+        layoutWriteTimerRef.current = window.setTimeout(() => { void persist(); }, retryDelay);
+      }
+    };
 
-  // Remove legacy geometry from the localStorage operational cache. The cloud
-  // row is canonical online; IndexedDB remains the offline layout snapshot.
-  useEffect(() => {
-    if (!supabaseClient || !isCloudTenantUuid(tenant.id)) return;
-    const cached = getTenantItem<Table[]>('tables', tenant.id);
-    if (Array.isArray(cached)) {
-      setTenantItem('tables', tablesWithoutLocalLayout(cached), tenant.id);
-    }
-  }, [tenant.id]);
+    layoutWriteTimerRef.current = window.setTimeout(() => { void persist(); }, 450);
+    return () => {
+      if (layoutWriteTimerRef.current !== null) window.clearTimeout(layoutWriteTimerRef.current);
+    };
+  }, [tables, tenant.zones, tenant.id, branchScopedCloud, activeBranchId, branchSyncRevision, addNotification]);
 
   const [selectedTableForOrder, setSelectedTableForOrder] = useState<Table | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(true);
@@ -1132,24 +1243,17 @@ export function App() {
         setMenuItems(snapshot.menuItems as MenuItem[]);
         setTenantItem('menu', snapshot.menuItems, tenant.id);
       }
-      const snapshotTableList = readTableSnapshot(snapshot.tables);
+      const snapshotTableList = branchScopedCloud ? null : readTableSnapshot(snapshot.tables);
       if (snapshotTableList) {
         const snapshotTables = normalizeTablePositions(snapshotTableList as Table[]);
         const syncState = tableLayoutSyncRef.current;
-        const snapshotBase = validateTableLayout(snapshot.tableLayoutBase);
         let restoredTables = snapshotTables;
         if (syncState.tenantId === tenant.id && syncState.remoteLayout !== null) {
-          const resolvedLayout = snapshotBase
-            ? mergeConcurrentTableLayouts(snapshotBase, projectTableLayout(snapshotTables), syncState.remoteLayout)
-            : syncState.remoteLayout;
-          restoredTables = mergeCloudLayoutIntoTables(snapshotTables, resolvedLayout);
-        } else if (snapshotBase) {
-          offlineSnapshotBaseRef.current = { tenantId: tenant.id, layout: snapshotBase };
+          restoredTables = mergeCloudLayoutIntoTables(snapshotTables, syncState.remoteLayout);
         }
         tablesRef.current = restoredTables;
         setTables(restoredTables);
-        const useCentralLayout = Boolean(supabaseClient && isCloudTenantUuid(tenant.id));
-        setTenantItem('tables', useCentralLayout ? tablesWithoutLocalLayout(restoredTables) : restoredTables, tenant.id);
+        setTenantItem('tables', restoredTables, tenant.id);
       }
       if (!hasTenantItem('staff', tenant.id) && snapshot.staff.length > 0) {
         setStaffList(snapshot.staff as UserProfile[]);
@@ -1159,8 +1263,9 @@ export function App() {
         setKdsOrders(current => current.length > 0 ? current : snapshot.kdsOrders as KDSOrder[]);
       }
       if (snapshot.tenant && !hasTenantItem('tenant_profile', tenant.id)) {
-        const snapshotTenant = snapshot.tenant as TenantInfo;
-        if (String(snapshotTenant.id) === String(tenant.id)) {
+          const rawSnapshotTenant = snapshot.tenant as TenantInfo;
+          const snapshotTenant = branchScopedCloud ? { ...rawSnapshotTenant, zones: [] } : rawSnapshotTenant;
+          if (String(snapshotTenant.id) === String(tenant.id)) {
           activeTenantIdRef.current = tenant.id;
           setTenant(snapshotTenant);
           setTenantItem('tenant_profile', snapshotTenant, tenant.id);
@@ -1172,7 +1277,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [localDbReady, tenant.id]);
+  }, [localDbReady, tenant.id, branchScopedCloud]);
 
   // Mantiene un snapshot local coherente para poder arrancar y consultar el POS offline.
   // Las credenciales sensibles se eliminan dentro de localDB antes de persistir.
@@ -1191,12 +1296,9 @@ export function App() {
         tenantId: tenant.id,
         version: 1,
         updatedAt: new Date().toISOString(),
-        tenant,
+        tenant: branchScopedCloud ? { ...tenant, zones: [] } : tenant,
         menuItems,
-        tables,
-        ...(syncState.tenantId === tenant.id && syncState.remoteLayout !== null
-          ? { tableLayoutBase: syncState.remoteLayout }
-          : {}),
+        tables: branchScopedCloud ? [] : tables,
         staff: isCloudTenantUuid(tenant.id) ? redactEmployeePins(staffList) : staffList,
         kdsOrders
       });
@@ -1207,7 +1309,7 @@ export function App() {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [localDbReady, hydratedSnapshotTenantId, tenant, menuItems, tables, staffList, kdsOrders]);
+  }, [localDbReady, hydratedSnapshotTenantId, tenant, branchScopedCloud, menuItems, tables, staffList, kdsOrders]);
 
   const handleLoginSuccess = (user: UserProfile, loggedTenant: TenantInfo) => {
     // El endpoint de login devuelve la identidad del tenant, pero los ajustes
@@ -1215,9 +1317,10 @@ export function App() {
     // guardados localmente por tenant. Restaurarlos aquí evita que el login
     // reemplace el tenant hidratado por uno sin salones.
     const savedTenant = getTenantProfileWithLegacyFallback(loggedTenant.id);
+    const cloudTenant = isCloudTenantUuid(loggedTenant.id);
     const restoredTenant: TenantInfo = {
       ...loggedTenant,
-      zones: resolveTenantZones(loggedTenant.zones, savedTenant?.zones),
+      zones: cloudTenant ? [] : resolveTenantZones(loggedTenant.zones, savedTenant?.zones),
       menuCategories: savedTenant?.menuCategories ?? loggedTenant.menuCategories ?? [],
       taxRegime: savedTenant?.taxRegime ?? loggedTenant.taxRegime,
       includeService10ByDefault: savedTenant?.includeService10ByDefault ?? loggedTenant.includeService10ByDefault,
@@ -1232,15 +1335,16 @@ export function App() {
     setCurrentUser(user);
     setTenant(restoredTenant);
     setMenuItems(getTenantItem<MenuItem[]>('menu', restoredTenant.id) || []);
-    setTables(normalizeTablePositions(getTenantItem<Table[]>('tables', restoredTenant.id) || []));
+    setTables(cloudTenant ? [] : normalizeTablePositions(getTenantItem<Table[]>('tables', restoredTenant.id) || []));
     setStaffList(getTenantItem<UserProfile[]>('staff', restoredTenant.id) || [user]);
     try {
       localStorage.setItem('saborai_user', JSON.stringify(user));
-      localStorage.setItem('saborai_tenant', JSON.stringify(restoredTenant));
+      const storedTenant = cloudTenant ? { ...restoredTenant, zones: [] } : restoredTenant;
+      localStorage.setItem('saborai_tenant', JSON.stringify(storedTenant));
       localStorage.setItem('saborai_account_user_id', user.id);
       localStorage.removeItem('saborai_employee_id');
-      setTenantItem('tenant_profile', restoredTenant, restoredTenant.id);
-      setTenantItem('zones', restoredTenant.zones || [], restoredTenant.id);
+      setTenantItem('tenant_profile', storedTenant, restoredTenant.id);
+      setTenantItem('zones', cloudTenant ? [] : restoredTenant.zones || [], restoredTenant.id);
     } catch {}
     // La suscripción se resuelve por tenant, nunca desde el estado de la cuenta anterior.
     const tenantSubscription = getTenantItem<SaboraiSubscription>('subscription', restoredTenant.id);
@@ -1675,10 +1779,199 @@ export function App() {
     const orderDescription = `Comanda actualizada en ${updatedTable.name || 'Mesa'} (${updatedTable.activeOrder?.orderNumber || 'pedido'})`;
     if (localDB.isOnline()) {
       void posCloudService.syncOperation('UPDATE_TABLE', updatedTable as unknown as Record<string, unknown>, tenant.id)
-        .catch(() => localDB.enqueueOfflineAction('UPDATE_TABLE', updatedTable, orderDescription, tenant.id));
+        .catch(error => {
+          if (error instanceof PosCloudSyncError && ['TABLE_ACCOUNT_MOVED', 'TABLE_ACCOUNT_NOT_OPEN'].includes(error.code || '')) {
+            addNotification({
+              id: `table_save_conflict_${Date.now()}`,
+              type: 'SYNC_ERROR',
+              title: 'La cuenta cambió en la nube',
+              message: 'No se guardó esta versión antigua. Actualiza el mapa y vuelve a abrir la cuenta en su mesa actual.',
+              timestamp: new Date(),
+              station: 'General'
+            });
+            return;
+          }
+          return localDB.enqueueOfflineAction('UPDATE_TABLE', updatedTable, orderDescription, tenant.id);
+        });
     } else {
       void localDB.enqueueOfflineAction('UPDATE_TABLE', updatedTable, orderDescription, tenant.id);
     }
+  };
+
+  const getActiveBranchTransferContext = () => {
+    const activeShift = cashShiftService.getActiveShift();
+    const registers = cashShiftService.getCashRegisters();
+    const activeRegister = registers.find(register => register.id === activeShift?.cashRegisterId);
+    if (!activeShift || activeShift.status !== 'OPEN' || !activeRegister?.isActive || !activeRegister.branchCode) {
+      return { branchCode: '', zones: [] as string[] };
+    }
+    return {
+      branchCode: activeRegister.branchCode,
+      registerId: activeRegister.id,
+      zones: getTransferableZonesForBranch(
+        registers,
+        Object.values(cashShiftService.getAllActiveShiftsMap()),
+        activeRegister.branchCode
+      )
+    };
+  };
+
+  const handleTransferTableAccount = async (sourceTable: Table, destinationTableId: string): Promise<boolean> => {
+    if (!localDB.isOnline()) {
+      addNotification({
+        id: `table_account_transfer_offline_${Date.now()}`,
+        type: 'SYNC_ERROR',
+        title: 'Conexión requerida',
+        message: 'Conecta el dispositivo para confirmar el traslado de forma segura entre mesas.',
+        timestamp: new Date(),
+        station: 'General'
+      });
+      return false;
+    }
+    if (isCloudTenantUuid(tenant.id) && !branchFloorplanReady) {
+      addNotification({
+        id: `table_account_transfer_branch_loading_${Date.now()}`,
+        type: 'SYNC_ERROR',
+        title: 'Sucursal sin sincronizar',
+        message: 'Espera a que termine de cargar el plano de la sucursal antes de trasladar la cuenta.',
+        timestamp: new Date(),
+        station: 'General'
+      });
+      return false;
+    }
+
+    const currentTables = tablesRef.current;
+    const currentSource = currentTables.find(table => table.id === sourceTable.id);
+    const destination = currentTables.find(table => table.id === destinationTableId);
+    const transferContext = getActiveBranchTransferContext();
+    if (!currentSource?.activeOrder || !destination || !transferContext.branchCode
+      || !transferContext.zones.includes(currentSource.zone)
+      || !transferContext.zones.includes(destination.zone)) return false;
+
+    const initialTransfer = transferTableAccount(
+      currentTables,
+      kdsOrders,
+      currentSource.id,
+      destination.id,
+      transferContext.zones
+    );
+    if (!initialTransfer) return false;
+
+    const tableSnapshot = (table: Table) => ({
+      id: table.id,
+      number: table.number,
+      name: table.name,
+      zone: table.zone,
+      seats: table.seats,
+      shape: table.shape,
+      x: table.x,
+      y: table.y,
+      rotation: table.rotation
+    });
+    const orderNumber = currentSource.activeOrder.orderNumber;
+    const transferPayload = {
+      branchCode: transferContext.branchCode,
+      orderNumber,
+      sourceTable: tableSnapshot(currentSource),
+      destinationTable: tableSnapshot(destination)
+    };
+    const signature = JSON.stringify({ tenantId: tenant.id, ...transferPayload });
+    const previousAttempt = pendingTableAccountTransferRef.current;
+    const operationId = previousAttempt?.signature === signature
+      ? previousAttempt.operationId
+      : `table_account_transfer_${Date.now()}_${globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2)}`;
+    pendingTableAccountTransferRef.current = { signature, operationId };
+
+    const sendTransfer = () => posCloudService.syncOperation<Record<string, unknown>>(
+      'TRANSFER_TABLE_ACCOUNT',
+      transferPayload,
+      tenant.id,
+      operationId
+    );
+    let confirmation: Record<string, unknown>;
+    try {
+      try {
+        confirmation = await sendTransfer();
+      } catch (firstError) {
+        const retryable = firstError instanceof TypeError
+          || (firstError instanceof PosCloudSyncError && firstError.status >= 500);
+        if (!retryable) throw firstError;
+        confirmation = await sendTransfer();
+      }
+    } catch (error) {
+      const retryable = error instanceof TypeError
+        || (error instanceof PosCloudSyncError && error.status >= 500);
+      if (!retryable) pendingTableAccountTransferRef.current = null;
+      addNotification({
+        id: `table_account_transfer_failed_${Date.now()}`,
+        type: 'SYNC_ERROR',
+        title: retryable ? 'Traslado sin confirmar' : 'Traslado no aplicado',
+        message: retryable
+          ? 'No se recibió confirmación. El mapa quedó igual; vuelve a intentar la misma mesa para consultar la misma operación.'
+          : error instanceof Error ? error.message : 'No se pudo confirmar el traslado en la nube.',
+        timestamp: new Date(),
+        station: 'General'
+      });
+      return false;
+    }
+
+    if (confirmation.orderNumber !== orderNumber
+      || confirmation.sourceClientTableId !== currentSource.id
+      || confirmation.destinationClientTableId !== destination.id
+      || confirmation.sourceStatus !== 'AVAILABLE'
+      || confirmation.destinationStatus !== currentSource.status) {
+      addNotification({
+        id: `table_account_transfer_unverified_${Date.now()}`,
+        type: 'SYNC_ERROR',
+        title: 'Traslado sin confirmar',
+        message: 'La respuesta del servidor no coincidió con esta solicitud. El mapa no se modificó; vuelve a intentar el mismo destino.',
+        timestamp: new Date(),
+        station: 'General'
+      });
+      return false;
+    }
+
+    const latestTables = tablesRef.current;
+    const latestTransfer = transferTableAccount(
+      latestTables,
+      kdsOrders,
+      currentSource.id,
+      destination.id,
+      transferContext.zones
+    );
+    if (!latestTransfer) {
+      const latestSource = latestTables.find(table => table.id === currentSource.id);
+      const latestDestination = latestTables.find(table => table.id === destination.id);
+      const alreadyReflected = latestSource?.status === 'AVAILABLE'
+        && !latestSource.activeOrder
+        && latestDestination?.activeOrder?.orderNumber === orderNumber;
+      if (!alreadyReflected) {
+        addNotification({
+          id: `table_account_transfer_local_conflict_${Date.now()}`,
+          type: 'SYNC_ERROR',
+          title: 'Actualiza el mapa',
+          message: 'El servidor confirmó el traslado, pero las mesas cambiaron durante la operación. Actualiza el mapa antes de continuar.',
+          timestamp: new Date(),
+          station: 'General'
+        });
+        return false;
+      }
+      handleUpdateKdsOrdersRealtime(initialTransfer.kdsOrders);
+    } else {
+      handleUpdateTables(latestTransfer.tables);
+      setSelectedTableForOrder(current => current?.id === currentSource.id ? latestTransfer.destinationTable : current);
+      handleUpdateKdsOrdersRealtime(latestTransfer.kdsOrders);
+    }
+    pendingTableAccountTransferRef.current = null;
+    addNotification({
+      id: `table_account_transfer_${Date.now()}`,
+      type: 'TABLE_UPDATE',
+      title: 'Cuenta trasladada',
+      message: `La cuenta completa pasó de ${currentSource.name} a ${destination.name}; conservó su número y contenido.`,
+      timestamp: new Date(),
+      station: 'General'
+    });
+    return true;
   };
 
   const handleUpdateTenantStatus = (status: SubscriptionStatus, graceEnds?: string) => {
@@ -2024,6 +2317,8 @@ export function App() {
                   onSelectTable={handleSelectTable}
                   onOpenOrder={handleOpenOrder}
                   onSplitBill={handleSplitBill}
+                  onTransferTableAccount={isCloudTenantUuid(tenant.id) ? handleTransferTableAccount : undefined}
+                  transferableZones={isCloudTenantUuid(tenant.id) ? getActiveBranchTransferContext().zones : []}
                   isAdmin={currentUser?.role === 'ADMIN'}
                   currentUser={currentUser}
                   onAuthenticateStaff={handleSwitchWaiter}

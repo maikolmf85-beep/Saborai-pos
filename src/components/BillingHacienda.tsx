@@ -471,7 +471,7 @@ Medio de Pago: ${paymentMethod}
     });
 
     // Deducción automática de insumos e ingredientes del inventario (escandallo)
-    const itemsToDeduct = activeItems.map(it => ({ name: it.name, quantity: it.quantity }));
+    const itemsToDeduct = activeItems.map(it => ({ name: it.name, quantity: it.quantity, menuItemId: it.menuItemId }));
     const deductionResult = inventoryService.deductItemsStock(itemsToDeduct, 'SALE_DEDUCTION');
     if (deductionResult.depletedItems.length > 0 && onNotify) {
       onNotify({
@@ -609,7 +609,7 @@ Medio de Pago: ${paymentMethod}
       items: activeItems.map(item => ({
         name: item.name,
         quantity: item.quantity,
-        menuItemId: item.id
+        menuItemId: item.menuItemId
       }))
     });
 

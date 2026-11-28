@@ -16,11 +16,18 @@ import { clearLegacyCashControlData, getTenantItem, removeTenantItem, setTenantI
 import { auditService } from './auditService';
 import { cashControlCloudService } from './cashControlCloudService';
 import { deleteCashRegisterFromState } from './cashRegisterDeletion';
+import { dailyCashService } from './dailyCashService';
+import { posCloudService } from './posCloudService';
 
 const TENANT_KEY_ACTIVE_SHIFTS_MAP = 'shifts_map';
 const TENANT_KEY_CURRENT_TERMINAL_ID = 'current_terminal_id';
 const TENANT_KEY_CASH_REGISTERS = 'cash_registers';
 const TENANT_KEY_SHIFTS_HISTORY = 'shifts_history';
+
+function getActiveCloudActorId(): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  return localStorage.getItem('saborai_employee_id') || localStorage.getItem('saborai_account_user_id');
+}
 
 export const DEFAULT_REGISTERS: CashRegister[] = [
   {
@@ -146,6 +153,12 @@ class CashShiftService {
     return this.currentTerminalId || (this.registers[0]?.id || 'caja-01');
   }
 
+  private notifyCashControlChanged(): void {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('saborai_cash_control_updated', { detail: { tenantId: this.tenantId } }));
+    }
+  }
+
   setCurrentRegisterId(id: string): CashRegister {
     const target = this.registers.find(r => r.id === id);
     if (!target) {
@@ -153,6 +166,7 @@ class CashShiftService {
     }
     this.currentTerminalId = id;
     this.saveToStorage();
+    this.notifyCashControlChanged();
     return target;
   }
 
@@ -208,6 +222,7 @@ class CashShiftService {
     if (index === -1) {
       throw new Error(`Caja con ID "${id}" no encontrada.`);
     }
+    const previousBranchId = id === this.currentTerminalId ? this.registers[index].branchId : undefined;
 
     if (updates.terminalCode) {
       updates.terminalCode = updates.terminalCode.replace(/[^0-9]/g, '').padStart(5, '0').slice(-5);
@@ -237,10 +252,15 @@ class CashShiftService {
     }
 
     this.saveToStorage();
+    if (id === this.currentTerminalId && previousBranchId !== this.registers[index].branchId) {
+      this.notifyCashControlChanged();
+    }
     return this.registers[index];
   }
 
   async deleteCashRegister(id: string): Promise<boolean> {
+    const previousTerminalId = this.currentTerminalId;
+    const previousBranchId = this.getCurrentRegister().branchId;
     const tenantId = this.tenantId;
     const nextState = await deleteCashRegisterFromState(
       this.registers,
@@ -256,6 +276,10 @@ class CashShiftService {
     this.registers = nextState.registers;
     this.currentTerminalId = nextState.currentTerminalId;
     this.saveToStorage();
+    if (previousTerminalId !== this.currentTerminalId
+      || previousBranchId !== this.getCurrentRegister().branchId) {
+      this.notifyCashControlChanged();
+    }
     return true;
   }
 
@@ -320,7 +344,7 @@ class CashShiftService {
     return this.shiftsHistory;
   }
 
-  openShift(
+  async openShift(
     tenant: TenantInfo,
     openedByUser: UserProfile,
     initialFloat: number,
@@ -328,7 +352,7 @@ class CashShiftService {
     registerId?: string,
     linkedZone?: string,
     linkedZones?: string[]
-  ): CashShift {
+  ): Promise<CashShift> {
     if (cashControlCloudService.isAvailable() && this.registers.length === 0) {
       throw new Error('No hay cajas configuradas en la nube. Crea una caja antes de abrir un turno.');
     }
@@ -337,6 +361,10 @@ class CashShiftService {
 
     if (!register) {
       throw new Error(`La caja con ID "${targetRegisterId}" no existe.`);
+    }
+    const remoteTenant = dailyCashService.supportsRemoteTenant(tenant?.id || '');
+    if (remoteTenant && (!register.branchId || getActiveCloudActorId() !== openedByUser.id)) {
+      throw new Error('La caja o la identidad de quien abre el turno no se pudo validar en el servidor. Vuelve a iniciar sesión con el responsable seleccionado.');
     }
     if (!register.isActive) {
       throw new Error(`La caja "${register.name}" está inactiva y no puede abrir un turno.`);
@@ -380,12 +408,6 @@ class CashShiftService {
       zonesToUse = [register.linkedZone];
     }
 
-    // Sincronizar en la configuración de la caja si se envió explícitamente
-    if (zonesToUse !== undefined && register) {
-      register.linkedZones = zonesToUse;
-      register.linkedZone = zonesToUse.length === 1 ? zonesToUse[0] : undefined;
-    }
-
     const primaryZone = zonesToUse && zonesToUse.length > 0 ? zonesToUse[0] : undefined;
 
     const newShift: CashShift = {
@@ -417,8 +439,31 @@ class CashShiftService {
       systemSummary: initialSummary
     };
 
+    if (remoteTenant) {
+      const remoteResult = await posCloudService.syncOperation<Record<string, unknown>>('OPEN_CASH_SHIFT', {
+        registerId: targetRegisterId,
+        branchId: register.branchId,
+        shiftId: newShift.id,
+        shiftNumber: newShift.shiftNumber,
+        openingFloat: initialFloat,
+        notes: notes || ''
+      }, tenant.id);
+      if (!remoteResult
+        || remoteResult.legacyShiftId !== newShift.id
+        || typeof remoteResult.openedAt !== 'string') {
+        throw new Error('El servidor no confirmó la apertura del turno; no se abrió localmente.');
+      }
+      newShift.openedAt = remoteResult.openedAt;
+    }
+
+    // Sincronizar en la configuración de la caja solo después de confirmar la apertura remota.
+    if (zonesToUse !== undefined && register) {
+      register.linkedZones = zonesToUse;
+      register.linkedZone = zonesToUse.length === 1 ? zonesToUse[0] : undefined;
+    }
+
     this.activeShiftsMap[targetRegisterId] = newShift;
-    this.saveToStorage();
+    this.saveToStorage(!remoteTenant);
     auditService.record({
       tenantId: newShift.tenantId,
       action: 'SHIFT_OPENED',
@@ -531,6 +576,7 @@ class CashShiftService {
   private async refreshFromCloud(): Promise<void> {
     if (!this.tenantId || !cashControlCloudService.isAvailable()) return;
     try {
+      const previousBranchId = this.getCurrentRegister().branchId;
       const snapshot = await cashControlCloudService.getCloudSnapshot(this.tenantId);
       const state = cashControlCloudService.toLocalState(snapshot);
       this.cloudHydrating = true;
@@ -543,6 +589,7 @@ class CashShiftService {
         this.currentTerminalId = (this.registers.find(register => register.isDefault) || this.registers[0])?.id || '';
       }
       this.saveToStorage(false);
+      if (previousBranchId !== this.getCurrentRegister().branchId) this.notifyCashControlChanged();
     } catch (error) {
       console.warn('[CashControl] No se pudo refrescar el estado cloud:', error);
     } finally {
@@ -613,7 +660,7 @@ class CashShiftService {
     return billsTotal + coinsTotal + Math.round(usdInCRC);
   }
 
-  closeShift(
+  async closeShift(
     countedCash: number,
     countedCards: number,
     countedSinpe: number,
@@ -622,7 +669,7 @@ class CashShiftService {
     differenceReason?: string,
     registerId?: string,
     dataphonesBreakdown?: DataphoneClosingEntry[]
-  ): { closedShift: CashShift; zReport: ZReportData } {
+  ): Promise<{ closedShift: CashShift; zReport: ZReportData }> {
     const targetRegisterId = registerId || this.currentTerminalId;
     const shift = this.activeShiftsMap[targetRegisterId];
 
@@ -633,28 +680,68 @@ class CashShiftService {
     const expected = shift.systemSummary.expectedCashInDrawer;
     const diff = countedCash - expected;
 
-    shift.status = 'CLOSED';
-    shift.closedBy = {
+    const closedShift: CashShift = {
+      ...shift,
+      status: 'CLOSED',
+      closedBy: {
       userId: closedByUser.id,
       userName: closedByUser.name
+      },
+      closedAt: new Date().toISOString(),
+      countedCash,
+      countedCards,
+      dataphonesBreakdown,
+      countedSinpe,
+      cashBreakdown,
+      cashDifference: diff,
+      differenceReason: differenceReason || '',
+      zReportGenerated: true
     };
-    shift.closedAt = new Date().toISOString();
-    shift.countedCash = countedCash;
-    shift.countedCards = countedCards;
-    shift.dataphonesBreakdown = dataphonesBreakdown;
-    shift.countedSinpe = countedSinpe;
-    shift.cashBreakdown = cashBreakdown;
-    shift.cashDifference = diff;
-    shift.differenceReason = differenceReason || '';
-    shift.zReportGenerated = true;
+
+    const remoteTenant = dailyCashService.supportsRemoteTenant(this.tenantId || shift.tenantId);
+    if (remoteTenant) {
+      const register = this.registers.find(item => item.id === targetRegisterId);
+      if (!register?.branchId || getActiveCloudActorId() !== closedByUser.id) {
+        throw new Error('La caja o la identidad de quien cierra el turno no se pudo validar en el servidor. No se modificó el estado local.');
+      }
+      const remoteResult = await posCloudService.syncOperation<Record<string, unknown>>('CLOSE_CASH_SHIFT', {
+        registerId: targetRegisterId,
+        branchId: register.branchId,
+        shiftId: shift.id,
+        countedCash,
+        countedCards,
+        countedSinpe,
+        cashBreakdown: cashBreakdown || null,
+        dataphonesBreakdown: dataphonesBreakdown || null,
+        differenceReason: differenceReason || '',
+        notes: shift.notes || ''
+      }, this.tenantId || shift.tenantId);
+      if (!remoteResult
+        || remoteResult.legacyShiftId !== shift.id
+        || typeof remoteResult.closedAt !== 'string') {
+        throw new Error('El servidor no confirmó el cierre del turno; la caja permanece abierta localmente.');
+      }
+      closedShift.closedAt = remoteResult.closedAt;
+      if (typeof remoteResult.countedCash === 'number') closedShift.countedCash = remoteResult.countedCash;
+      if (typeof remoteResult.difference === 'number') closedShift.cashDifference = remoteResult.difference;
+      if (remoteResult.summary && typeof remoteResult.summary === 'object' && !Array.isArray(remoteResult.summary)) {
+        closedShift.systemSummary = {
+          ...closedShift.systemSummary,
+          ...(remoteResult.summary as Partial<ShiftSystemSummary>)
+        };
+      }
+      if (typeof remoteResult.expectedCash === 'number') {
+        closedShift.systemSummary.expectedCashInDrawer = remoteResult.expectedCash;
+      }
+    }
 
     // Archive into history (newest first)
-    this.shiftsHistory = [shift, ...this.shiftsHistory];
+    this.shiftsHistory = [closedShift, ...this.shiftsHistory];
     delete this.activeShiftsMap[targetRegisterId];
-    this.saveToStorage();
+    this.saveToStorage(!remoteTenant);
 
-    const zReport = this.generateZReport(shift);
-    return { closedShift: shift, zReport };
+    const zReport = this.generateZReport(closedShift);
+    return { closedShift, zReport };
   }
 
   generateZReport(shift: CashShift, tenant?: TenantInfo): ZReportData {

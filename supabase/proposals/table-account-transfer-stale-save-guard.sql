@@ -1,0 +1,26 @@
+-- NOTA DE REVISIÓN — NO APLICAR COMO MIGRACIÓN.
+--
+-- La carrera de reubicación de pos_orders.table_id queda protegida en código
+-- por api/offline/sync.ts: para una orden existente, UPDATE_TABLE no hace
+-- upsert de pos_tables; actualiza pos_orders solo si id, tenant_id, table_id
+-- esperado y status abierto siguen coincidiendo, exige una fila y solo después
+-- reescribe los artículos. Si el traslado gana la carrera, el CAS devuelve
+-- TABLE_ACCOUNT_MOVED antes de borrar/reinsertar artículos. Si UPDATE_TABLE
+-- gana primero, un traslado concurrente posterior puede mover la orden y no
+-- existe una escritura tardía de table_id que la devuelva al origen.
+--
+-- Por esa razón, esta protección no necesita SQL adicional. El endpoint rechaza
+-- el conflicto con 409 y la UI no encola ese rechazo determinista. El guardado
+-- de metadatos de la mesa se omite deliberadamente para órdenes existentes;
+-- el plano visual se sincroniza por su ruta independiente.
+--
+-- Límite explícito: la actualización del registro de orden y el reemplazo de
+-- pos_order_items siguen siendo varias llamadas HTTP. El CAS evita reubicar la
+-- cuenta tras un traslado, pero no convierte la edición completa de artículos
+-- en una transacción. Si se requiere atomicidad de orden+artículos, diseñar y
+-- revisar una RPC nueva que incluya ambas operaciones en una única transacción.
+-- La función previa sync_pos_table_snapshot_for_order no se conserva como SQL
+-- ejecutable porque solo actualizaba pos_tables y no resolvía por sí sola el
+-- vínculo de la orden ni la reescritura de artículos.
+--
+-- No aplicar este archivo ni efectuar cambios en la base durante esta revisión.

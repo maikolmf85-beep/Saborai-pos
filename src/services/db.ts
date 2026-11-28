@@ -24,7 +24,7 @@ export interface OfflineSyncQueueItem {
   actorUserId?: string;
   actorEmployeeId?: string | null;
   synced: boolean;
-  status?: 'PENDING' | 'PROCESSING' | 'SYNCED' | 'FAILED';
+  status?: 'PENDING' | 'PROCESSING' | 'SYNCED' | 'FAILED' | 'PAUSED';
   attemptCount?: number;
   nextAttemptAt?: string;
   lastError?: string;
@@ -285,16 +285,27 @@ export class SaboraiLocalDB {
     });
   }
 
-  async syncAllPending(tenantId = this.activeTenantId ?? ''): Promise<{ syncedCount: number; failedCount: number; remainingCount: number }> {
-    if (!tenantId) return { syncedCount: 0, failedCount: 0, remainingCount: 0 };
+  async syncAllPending(
+    tenantId = this.activeTenantId ?? '',
+    options: { retryPaused?: boolean } = {}
+  ): Promise<{ syncedCount: number; failedCount: number; pausedCount: number; remainingCount: number }> {
+    if (!tenantId) return { syncedCount: 0, failedCount: 0, pausedCount: 0, remainingCount: 0 };
     if (this.syncInFlight) {
-      return { syncedCount: 0, failedCount: 0, remainingCount: await this.getPendingCount(tenantId) };
+      const pendingWhileSyncing = await this.getPendingItems(tenantId);
+      return {
+        syncedCount: 0,
+        failedCount: 0,
+        pausedCount: pendingWhileSyncing.filter(item => item.status === 'PAUSED').length,
+        remainingCount: pendingWhileSyncing.length
+      };
     }
     this.syncInFlight = true;
-    const pending = await this.getPendingItems(tenantId);
+    const allPending = await this.getPendingItems(tenantId);
+    const pending = allPending.filter(item => options.retryPaused || item.status !== 'PAUSED');
+    const currentPausedCount = allPending.filter(item => item.status === 'PAUSED').length;
     if (!this.isOnline() || pending.length === 0) {
       this.syncInFlight = false;
-      return { syncedCount: 0, failedCount: 0, remainingCount: pending.length };
+      return { syncedCount: 0, failedCount: 0, pausedCount: currentPausedCount, remainingCount: allPending.length };
     }
 
     const token = typeof localStorage !== 'undefined' ? localStorage.getItem('saborai_token') : null;
@@ -302,17 +313,27 @@ export class SaboraiLocalDB {
     const employeeId = typeof localStorage !== 'undefined' ? localStorage.getItem('saborai_employee_id') : null;
     const activeTenantId = typeof localStorage !== 'undefined' ? localStorage.getItem('saborai_active_tenant_id') : null;
     if (!token || !accountUserId) {
-      for (const item of pending) await this.markFailed(item, 'No hay una sesión autenticada que permita verificar la identidad original.');
+      for (const item of pending) {
+        if (item.status === 'PAUSED') continue;
+        await this.markFailed(item, 'No hay una sesión autenticada que permita verificar la identidad original.');
+      }
+      const remainingItems = await this.getPendingItems(tenantId);
       const remainingCount = await this.getPendingCount(tenantId);
       await this.notifyActiveTenantCount();
       this.syncInFlight = false;
-      return { syncedCount: 0, failedCount: pending.length, remainingCount };
+      return {
+        syncedCount: 0,
+        failedCount: pending.filter(item => item.status !== 'PAUSED').length,
+        pausedCount: remainingItems.filter(item => item.status === 'PAUSED').length,
+        remainingCount
+      };
     }
 
     let syncedCount = 0;
     let failedCount = 0;
     for (const originalItem of pending) {
       if (!originalItem.actorUserId || !originalItem.tenantId) {
+        if (originalItem.status === 'PAUSED') continue;
         await this.updateQueueItem({
           ...originalItem,
           status: 'FAILED',
@@ -344,7 +365,11 @@ export class SaboraiLocalDB {
           })
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error || `Error HTTP ${response.status}`);
+        if (!response.ok) {
+          throw Object.assign(new Error(data?.error || `Error HTTP ${response.status}`), {
+            code: typeof data?.code === 'string' ? data.code : undefined
+          });
+        }
 
         await this.updateQueueItem({
           ...processingItem,
@@ -355,15 +380,31 @@ export class SaboraiLocalDB {
         });
         syncedCount += 1;
       } catch (error: any) {
+        if (processingItem.action === 'DEDUCT_INVENTORY' && error?.code === 'INVENTORY_SYNC_PAUSED') {
+          await this.updateQueueItem({
+            ...processingItem,
+            status: 'PAUSED',
+            synced: false,
+            nextAttemptAt: undefined,
+            lastError: error?.message || 'La sincronización de inventario está pausada temporalmente.'
+          });
+          continue;
+        }
         await this.markFailed(processingItem, error?.message || 'No se pudo sincronizar la operación.');
         failedCount += 1;
       }
     }
 
+    const remainingItems = await this.getPendingItems(tenantId);
     const remainingCount = await this.getPendingCount(tenantId);
     await this.notifyActiveTenantCount();
     this.syncInFlight = false;
-    return { syncedCount, failedCount, remainingCount };
+    return {
+      syncedCount,
+      failedCount,
+      pausedCount: remainingItems.filter(item => item.status === 'PAUSED').length,
+      remainingCount
+    };
   }
 }
 

@@ -1,6 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { supabaseAdmin as supabase } from '../_utils/supabase.js';
-import { handleOptions, requireAuth, requireRole, setCorsHeaders } from '../_utils/security.js';
+import { supabaseAdmin as supabase } from './supabase.js';
+import { handleOptions, requireAuth, requireRole, setCorsHeaders } from './security.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   setCorsHeaders(req, res);

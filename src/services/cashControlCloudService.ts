@@ -217,6 +217,7 @@ class CashControlCloudService {
     const registers = getVisibleCashRegisters(snapshot.registers).map(register => ({
       id: register.legacy_id || register.id,
       name: register.name,
+      branchId: register.branch_id,
       terminalCode: register.terminal_code,
       branchCode: branchCodes.get(register.branch_id) || '001',
       isDefault: register.is_default,

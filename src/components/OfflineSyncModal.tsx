@@ -31,6 +31,7 @@ export const OfflineSyncModal: React.FC<OfflineSyncModalProps> = ({
   const [items, setItems] = useState<OfflineSyncQueueItem[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncSuccessMsg, setSyncSuccessMsg] = useState<string | null>(null);
+  const [syncPaused, setSyncPaused] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -42,19 +43,27 @@ export const OfflineSyncModal: React.FC<OfflineSyncModalProps> = ({
 
   const handleSyncNow = async () => {
     if (!isOnline) {
+      setSyncPaused(false);
       setSyncSuccessMsg('No hay conexión. Las operaciones permanecen guardadas en este dispositivo.');
       return;
     }
     setIsSyncing(true);
-    const result = await localDB.syncAllPending(tenantId);
+    const result = await localDB.syncAllPending(tenantId, { retryPaused: true });
     setIsSyncing(false);
     setItems(await localDB.getPendingItems(tenantId));
-    setSyncSuccessMsg(
-      result.failedCount > 0
-        ? `${result.syncedCount} sincronizadas, ${result.failedCount} con error. Quedan ${result.remainingCount} pendientes.`
-        : `${result.syncedCount} operaciones sincronizadas. Quedan ${result.remainingCount} pendientes.`
-    );
-    setTimeout(() => setSyncSuccessMsg(null), 4500);
+    setSyncPaused(result.pausedCount > 0);
+    const summary = [
+      `${result.syncedCount} sincronizadas`,
+      result.failedCount > 0 ? `${result.failedCount} con error` : '',
+      result.pausedCount === 1 ? '1 operación de inventario en pausa; se conserva en este dispositivo' : '',
+      result.pausedCount > 1 ? `${result.pausedCount} operaciones de inventario en pausa; se conservan en este dispositivo` : '',
+      `quedan ${result.remainingCount} pendientes`
+    ].filter(Boolean).join('; ');
+    setSyncSuccessMsg(`${summary}.`);
+    setTimeout(() => {
+      setSyncSuccessMsg(null);
+      setSyncPaused(false);
+    }, 4500);
   };
 
   return (
@@ -117,10 +126,15 @@ export const OfflineSyncModal: React.FC<OfflineSyncModalProps> = ({
 
         {/* Sync Success Banner */}
         {syncSuccessMsg && (
-          <div className="p-3 bg-emerald-100 border border-emerald-300 text-emerald-900 rounded-xl text-xs font-bold flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+          <div className={`p-3 border rounded-xl text-xs font-bold flex items-center gap-2 ${syncPaused ? 'bg-amber-100 border-amber-300 text-amber-950' : 'bg-emerald-100 border-emerald-300 text-emerald-900'}`}>
+            <CheckCircle2 className={`w-4 h-4 ${syncPaused ? 'text-amber-700' : 'text-emerald-700'}`} />
             <span>{syncSuccessMsg}</span>
           </div>
+        )}
+        {items.some(item => item.status === 'PAUSED') && (
+          <p className="text-[11px] leading-relaxed text-amber-800">
+            El inventario pausado se conserva localmente y no se reintenta en segundo plano. Usa “Sincronizar Ahora” después de reanudar.
+          </p>
         )}
 
         {/* Queue List */}
@@ -146,13 +160,13 @@ export const OfflineSyncModal: React.FC<OfflineSyncModalProps> = ({
                       <span>{new Date(it.timestamp).toLocaleTimeString('es-CR')}</span>
                     </span>
                     {it.lastError && (
-                      <span className="block max-w-[280px] truncate text-[10px] text-red-600" title={it.lastError}>
+                      <span className={`block max-w-[280px] truncate text-[10px] ${it.status === 'PAUSED' ? 'text-amber-700' : 'text-red-600'}`} title={it.lastError}>
                         {it.lastError}
                       </span>
                     )}
                   </div>
-                  <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${it.status === 'FAILED' ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-800'}`}>
-                    {it.status === 'FAILED' ? 'Error / reintento' : 'Pendiente'}
+                  <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${it.status === 'FAILED' ? 'bg-red-100 text-red-800' : 'bg-amber-100 text-amber-900'}`}>
+                    {it.status === 'PAUSED' ? 'Pausado / conservado' : it.status === 'FAILED' ? 'Error / reintento' : it.status === 'PROCESSING' ? 'Sincronizando' : 'Pendiente'}
                   </span>
                 </div>
               ))

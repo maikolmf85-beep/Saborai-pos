@@ -1,6 +1,23 @@
 import type { ElectronicInvoiceCR, Table } from '../types';
 
-export type PosCloudAction = 'UPDATE_TABLE' | 'PAYMENT' | 'DEDUCT_INVENTORY' | 'EMIT_INVOICE';
+export type PosCloudAction =
+  | 'UPDATE_TABLE'
+  | 'TRANSFER_TABLE_ACCOUNT'
+  | 'PAYMENT'
+  | 'DEDUCT_INVENTORY'
+  | 'EMIT_INVOICE'
+  | 'DAILY_CASH_STATUS'
+  | 'OPEN_DAILY_CASH'
+  | 'CLOSE_DAILY_CASH'
+  | 'OPEN_CASH_SHIFT'
+  | 'CLOSE_CASH_SHIFT';
+
+export class PosCloudSyncError extends Error {
+  constructor(message: string, public readonly status: number, public readonly code: string | null = null) {
+    super(message);
+    this.name = 'PosCloudSyncError';
+  }
+}
 
 export interface SaleCloudPayload {
   table: Table;
@@ -55,7 +72,13 @@ class PosCloudService {
       body: JSON.stringify({ operationId, tenantId, action, ...actor, payload })
     });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || `No se pudo sincronizar ${action}.`);
+    if (!response.ok) {
+      throw new PosCloudSyncError(
+        data.error || `No se pudo sincronizar ${action}.`,
+        response.status,
+        typeof data.code === 'string' ? data.code : null
+      );
+    }
     return data.result as T;
   }
 
