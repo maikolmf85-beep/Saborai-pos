@@ -13,6 +13,7 @@ export interface Props {
   keywords?: string[];
   canonicalUrl?: string;
   noindex?: boolean;
+  disableGoogleAnalytics?: boolean;
 }
 
 const {
@@ -27,6 +28,7 @@ const {
   keywords = [],
   canonicalUrl,
   noindex = false,
+  disableGoogleAnalytics = false,
 } = Astro.props;
 
 const siteTitle = 'SaborAI Blog';
@@ -36,7 +38,7 @@ const ogImage = new URL(image, Astro.site).href;
 const metaKeywords = [...keywords, ...tags];
 
 // Google Analytics Measurement ID - Replace with your actual GA4 ID
-const GA_ID = import.meta.env.PUBLIC_GA_ID || 'G-XXXXXXXXXX';
+const GA_ID = disableGoogleAnalytics ? '' : (import.meta.env.PUBLIC_GA_ID || 'G-XXXXXXXXXX');
 ---
 
 <!doctype html>

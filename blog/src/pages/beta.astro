@@ -1,5 +1,6 @@
 ---
 import BaseLayout from '../layouts/BaseLayout.astro';
+import Analytics from '@vercel/analytics/astro';
 
 const supportEmail = 'maikolr85@outlook.es';
 const provinces = [
@@ -17,8 +18,17 @@ const provinces = [
   title="Beta gratis para restaurantes en Costa Rica"
   description="Buscamos de 3 a 5 restaurantes en Costa Rica para probar SaborAI POS sin costo durante la beta. Conoce sus funciones y postúlate."
   canonicalUrl="https://blog.saborai.site/beta"
+  disableGoogleAnalytics={true}
   keywords={['beta POS restaurantes', 'POS para restaurantes Costa Rica', 'SaborAI beta', 'software gastronómico']}
 >
+  <script is:inline>
+    function webAnalyticsBeforeSend(event) {
+      const url = new URL(event.url, window.location.origin);
+      if (url.pathname !== '/beta' && url.pathname !== '/beta/') return null;
+      return { ...event, url: `${url.origin}${url.pathname}` };
+    }
+  </script>
+  <Analytics />
   <section class="beta-hero relative isolate overflow-hidden">
     <div class="beta-glow beta-glow-one" aria-hidden="true"></div>
     <div class="beta-glow beta-glow-two" aria-hidden="true"></div>
