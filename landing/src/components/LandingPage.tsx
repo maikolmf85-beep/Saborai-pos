@@ -4,6 +4,7 @@ import {
   Sparkles,
   CheckCircle2,
   ArrowRight,
+  CreditCard,
   ShieldCheck,
   ChevronRight,
   TrendingUp,
@@ -24,6 +25,7 @@ import {
   Layers
 } from 'lucide-react';
 import type { SubscriptionPlan } from '../types';
+import { registerAccount, registerDemo } from '../services/posApi';
 
 interface LandingPageProps {
   onEnterPOS: (isDemo?: boolean) => void;
@@ -99,6 +101,16 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onEnterPOS }) => {
   const [scrolled, setScrolled] = useState(false);
 
   const [demoEmailModal, setDemoEmailModal] = useState(false);
+  const [demoEmail, setDemoEmail] = useState('');
+  const [demoError, setDemoError] = useState<string | null>(null);
+  const [isSubmittingDemo, setIsSubmittingDemo] = useState(false);
+  const [restaurantName, setRestaurantName] = useState('');
+  const [ownerName, setOwnerName] = useState('');
+  const [ownerEmail, setOwnerEmail] = useState('');
+  const [phone, setPhone] = useState('');
+  const [password, setPassword] = useState('');
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [isSubmittingRegistration, setIsSubmittingRegistration] = useState(false);
 
   const { ref: statsRef, inView: statsInView } = useInView();
 
@@ -316,9 +328,60 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onEnterPOS }) => {
     },
   ];
 
-  const handleDemoContinue = () => {
-    setDemoEmailModal(false);
-    onEnterPOS(true);
+  const tilopayLinks: Record<SubscriptionPlan, string> = {
+    express: selectedCurrency === 'CRC' ? 'https://tp.cr/l/TnpZek5nPT18MQ==' : 'https://tp.cr/l/TnpZMU1RPT18MQ==',
+    pro: selectedCurrency === 'CRC' ? 'https://tp.cr/l/TnpZME9RPT18MQ==' : 'https://tp.cr/l/TnpZMU1nPT18MQ==',
+    multibranch: selectedCurrency === 'CRC' ? 'https://tp.cr/l/TnpZMU1BPT18MQ==' : 'https://tp.cr/l/TnpZMU13PT18MQ=='
+  };
+
+  const handleRegistrationSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setCheckoutError(null);
+    if (!selectedPlanModal) return;
+
+    setIsSubmittingRegistration(true);
+    try {
+      await registerAccount({
+        email: ownerEmail,
+        password,
+        name: ownerName || 'Admin',
+        phone: phone || '',
+        restaurantName: restaurantName || 'Restaurante',
+        plan: selectedPlanModal,
+      });
+
+      localStorage.setItem('saborai_pending_user', JSON.stringify({
+        id: Date.now().toString(),
+        name: ownerName,
+        email: ownerEmail,
+        phone,
+        restaurantName,
+        role: 'ADMIN',
+        active: true,
+      }));
+      window.location.assign(tilopayLinks[selectedPlanModal] || tilopayLinks.pro);
+    } catch (error) {
+      setCheckoutError(error instanceof Error ? error.message : 'Error al registrar usuario. Por favor intenta de nuevo.');
+    } finally {
+      setIsSubmittingRegistration(false);
+    }
+  };
+
+  const handleDemoSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!demoEmail) return;
+
+    setDemoError(null);
+    setIsSubmittingDemo(true);
+    try {
+      await registerDemo(demoEmail);
+      setDemoEmailModal(false);
+      onEnterPOS(true);
+    } catch (error) {
+      setDemoError(error instanceof Error ? error.message : 'No se pudo iniciar la demo. Por favor intenta de nuevo.');
+    } finally {
+      setIsSubmittingDemo(false);
+    }
   };
 
   return (
@@ -738,44 +801,66 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onEnterPOS }) => {
         <p className="mt-2 text-xs text-[#a9b994]">Propiedad de Maikol Rafael Matamoros Fernández</p>
       </footer>
 
-      {/* PREVIEW SAFE: no registration data or payment checkout is collected here. */}
+      {/* REGISTRATION AND PAYMENT MODAL */}
       {selectedPlanModal && (
-        <div role="dialog" aria-modal="true" aria-labelledby="preview-plan-title" className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#3b3733]/40 backdrop-blur-sm lp-fade-in">
+        <div role="dialog" aria-modal="true" aria-labelledby="registration-title" className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#3b3733]/40 backdrop-blur-sm lp-fade-in">
           <div className="bg-white rounded-3xl p-8 max-w-md w-full shadow-2xl relative max-h-[90vh] overflow-y-auto">
-            <button type="button" aria-label="Cerrar" onClick={() => setSelectedPlanModal(null)} className="absolute top-5 right-5 text-[#a9b994] hover:text-[#3b3733]">
+            <button type="button" aria-label="Cerrar" onClick={() => setSelectedPlanModal(null)} disabled={isSubmittingRegistration} className="absolute top-5 right-5 text-[#a9b994] hover:text-[#3b3733] disabled:opacity-50">
               <X className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-3 mb-6">
-              <div className="p-3 rounded-xl bg-[#f4f7f0]"><ShieldCheck className="w-6 h-6 text-[#588157]" /></div>
+              <div className="p-3 rounded-xl bg-[#f4f7f0]"><CreditCard className="w-6 h-6 text-[#588157]" /></div>
               <div>
-                <h3 id="preview-plan-title" className="text-lg font-black text-[#3b3733]">Plan seleccionado</h3>
+                <h3 id="registration-title" className="text-lg font-black text-[#3b3733]">Registro de Cuenta</h3>
                 <p className="text-xs text-[#6b686d]">{plans.find((plan) => plan.id === selectedPlanModal)?.name ?? selectedPlanModal}</p>
               </div>
             </div>
-            <div className="space-y-4">
-              <p className="text-sm leading-relaxed text-[#6b686d]">La contratación está desactivada en este Preview. No se crea una cuenta, no se envía información y no se abre el checkout de TiloPay.</p>
-              <button type="button" onClick={() => setSelectedPlanModal(null)} className="w-full py-3 rounded-xl font-bold text-white bg-[#588157] hover:opacity-90">Entendido</button>
-            </div>
+            <form onSubmit={handleRegistrationSubmit} className="space-y-4">
+              {checkoutError && <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-600 text-sm text-center font-medium">{checkoutError}</div>}
+              <div className="space-y-3">
+                <input required type="text" autoComplete="organization" placeholder="Nombre de tu Restaurante" value={restaurantName} onChange={event => setRestaurantName(event.target.value)} className="w-full p-3 rounded-xl border border-[#a9b994]/40 bg-[#f4f7f0] outline-none focus:border-[#588157] text-sm" />
+                <input required type="text" autoComplete="name" placeholder="Tu Nombre Completo" value={ownerName} onChange={event => setOwnerName(event.target.value)} className="w-full p-3 rounded-xl border border-[#a9b994]/40 bg-[#f4f7f0] outline-none focus:border-[#588157] text-sm" />
+                <input required type="email" autoComplete="email" placeholder="Correo Electrónico (Tu usuario)" value={ownerEmail} onChange={event => setOwnerEmail(event.target.value)} className="w-full p-3 rounded-xl border border-[#a9b994]/40 bg-[#f4f7f0] outline-none focus:border-[#588157] text-sm" />
+                <input required type="tel" autoComplete="tel" placeholder="Número de Teléfono (WhatsApp)" value={phone} onChange={event => setPhone(event.target.value)} className="w-full p-3 rounded-xl border border-[#a9b994]/40 bg-[#f4f7f0] outline-none focus:border-[#588157] text-sm" />
+                <input required type="password" autoComplete="new-password" placeholder="Crea tu Contraseña" value={password} onChange={event => setPassword(event.target.value)} className="w-full p-3 rounded-xl border border-[#a9b994]/40 bg-[#f4f7f0] outline-none focus:border-[#588157] text-sm" />
+              </div>
+
+              <div className="bg-[#f4f7f0] p-4 rounded-2xl text-center border border-[#a9b994]/30 mt-4">
+                <ShieldCheck className="w-6 h-6 text-[#588157] mx-auto mb-2" />
+                <p className="text-xs text-[#6b686d] leading-relaxed">Al continuar, tus datos se enviarán a Saborai POS para crear la cuenta. Después podrás seguir al checkout seguro de TiloPay.</p>
+              </div>
+
+              <button type="submit" disabled={isSubmittingRegistration} className="w-full py-4 mt-2 bg-[#588157] text-white rounded-xl font-bold hover:scale-[1.02] shadow-md transition-transform flex items-center justify-center gap-2 disabled:opacity-70 disabled:hover:scale-100">
+                <span>{isSubmittingRegistration ? 'Registrando...' : 'Ir al Pago Seguro'}</span>
+                {!isSubmittingRegistration && <ArrowRight className="w-4 h-4" />}
+              </button>
+            </form>
           </div>
         </div>
       )}
 
-      {/* The live POS demo remains available; this Preview itself collects no email. */}
+      {/* DEMO EMAIL FORM */}
       {demoEmailModal && (
-        <div role="dialog" aria-modal="true" aria-labelledby="preview-demo-title" className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#3b3733]/40 backdrop-blur-sm lp-fade-in">
+        <div role="dialog" aria-modal="true" aria-labelledby="demo-title" className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#3b3733]/40 backdrop-blur-sm lp-fade-in">
           <div className="bg-white rounded-3xl p-8 max-w-sm w-full shadow-2xl relative">
-            <button type="button" aria-label="Cerrar" onClick={() => setDemoEmailModal(false)} className="absolute top-5 right-5 text-[#a9b994] hover:text-[#3b3733]">
+            <button type="button" aria-label="Cerrar" onClick={() => setDemoEmailModal(false)} disabled={isSubmittingDemo} className="absolute top-5 right-5 text-[#a9b994] hover:text-[#3b3733] disabled:opacity-50">
               <X className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-3 mb-6">
               <div className="p-3 rounded-xl bg-[#f4f7f0]"><Play className="w-6 h-6 text-[#588157]" /></div>
               <div>
-                <h3 id="preview-demo-title" className="text-lg font-black text-[#3b3733]">Demo interactivo</h3>
+                <h3 id="demo-title" className="text-lg font-black text-[#3b3733]">Ingresar al Demo</h3>
                 <p className="text-xs text-[#6b686d]">La demo de Saborai POS</p>
               </div>
             </div>
-            <p className="text-sm leading-relaxed text-[#6b686d] mb-5">Abrirás la demo en el sitio oficial del POS. Este Preview no solicita ni envía correos.</p>
-            <button type="button" onClick={handleDemoContinue} className="w-full py-3 bg-[#588157] text-white rounded-xl font-bold hover:scale-[1.02] shadow-md transition-transform">Abrir Demo</button>
+            <form onSubmit={handleDemoSubmit} className="space-y-4">
+              <p className="text-sm leading-relaxed text-[#6b686d]">Ingresa tu correo para solicitar acceso y abrir la demo interactiva.</p>
+              {demoError && <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-600 text-sm text-center font-medium">{demoError}</div>}
+              <input required type="email" autoComplete="email" placeholder="Tu Correo Electrónico" value={demoEmail} onChange={event => setDemoEmail(event.target.value)} className="w-full p-3 rounded-xl border border-[#a9b994]/40 bg-[#f4f7f0] outline-none focus:border-[#588157] text-sm" />
+              <button type="submit" disabled={isSubmittingDemo} className="w-full py-3 bg-[#588157] text-white rounded-xl font-bold hover:scale-[1.02] shadow-md transition-transform disabled:opacity-70 disabled:hover:scale-100">
+                {isSubmittingDemo ? 'Iniciando...' : 'Comenzar Demo'}
+              </button>
+            </form>
           </div>
         </div>
       )}

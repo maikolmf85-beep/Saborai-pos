@@ -3,6 +3,7 @@ import jwt from 'jsonwebtoken';
 import { supabaseAdmin } from './supabase.js';
 import { hasRolePermission } from './rolePermissions.js';
 import { buildEmployeeAuthContext } from './employeeSession.js';
+import { buildCorsHeaders, configuredOrigins } from './corsPolicy.js';
 
 export interface AuthContext {
   userId: string;
@@ -14,11 +15,6 @@ export interface AuthContext {
   employeeName?: string;
 }
 
-function configuredOrigins(): string[] {
-  const raw = process.env.ALLOWED_ORIGINS || 'https://saborai.site,https://www.saborai.site,https://pos.saborai.site,https://admin.saborai.site';
-  return raw.split(',').map(origin => origin.trim()).filter(Boolean);
-}
-
 export function getJwtSecret(): string {
   const secret = process.env.JWT_SECRET?.trim();
   if (!secret || secret.length < 32) {
@@ -28,16 +24,9 @@ export function getJwtSecret(): string {
 }
 
 export function setCorsHeaders(req: VercelRequest, res: VercelResponse): void {
-  const origin = req.headers.origin;
-  const allowed = origin && configuredOrigins().includes(origin) ? origin : configuredOrigins()[0];
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', allowed);
-  res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
-  res.setHeader(
-    'Access-Control-Allow-Headers',
-    'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version, Authorization, X-Tilopay-Signature'
-  );
+  for (const [name, value] of Object.entries(buildCorsHeaders(req.headers.origin))) {
+    res.setHeader(name, value);
+  }
 }
 
 export function handleOptions(req: VercelRequest, res: VercelResponse): boolean {
