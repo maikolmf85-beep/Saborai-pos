@@ -20,6 +20,47 @@ const allPosts = (await getCollection('blog'))
   .filter((p) => p.slug !== post.slug && p.data.category === post.data.category)
   .sort((a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf())
   .slice(0, 3);
+
+const canonicalUrl = new URL(`/blog/${post.slug}`, Astro.site).href;
+const articleSchema = {
+  '@context': 'https://schema.org',
+  '@graph': [
+    {
+      '@type': 'BlogPosting',
+      '@id': `${canonicalUrl}#article`,
+      mainEntityOfPage: { '@type': 'WebPage', '@id': canonicalUrl },
+      url: canonicalUrl,
+      headline: post.data.title,
+      description: post.data.description,
+      image: post.data.heroImage ? new URL(post.data.heroImage, Astro.site).href : undefined,
+      datePublished: post.data.pubDate.toISOString(),
+      dateModified: post.data.updatedDate?.toISOString(),
+      author: { '@type': 'Organization', name: post.data.author },
+      publisher: {
+        '@type': 'Organization',
+        name: 'SaborAI POS',
+        url: 'https://saborai.site/',
+        logo: {
+          '@type': 'ImageObject',
+          url: 'https://blog.saborai.site/assets/logos/finales/Logotipoweb.png',
+        },
+      },
+      articleSection: post.data.category,
+      keywords: post.data.tags,
+      inLanguage: 'es-CR',
+      isAccessibleForFree: true,
+    },
+    {
+      '@type': 'BreadcrumbList',
+      itemListElement: [
+        { '@type': 'ListItem', position: 1, name: 'Inicio', item: 'https://blog.saborai.site/' },
+        { '@type': 'ListItem', position: 2, name: 'Blog', item: 'https://blog.saborai.site/blog' },
+        { '@type': 'ListItem', position: 3, name: post.data.title, item: canonicalUrl },
+      ],
+    },
+  ],
+};
+const articleSchemaJson = JSON.stringify(articleSchema).replace(/</g, '\\u003c');
 ---
 
 <BaseLayout
@@ -31,7 +72,10 @@ const allPosts = (await getCollection('blog'))
   modifiedTime={post.data.updatedDate?.toISOString()}
   author={post.data.author}
   tags={post.data.tags}
+  canonicalUrl={canonicalUrl}
 >
+  <script slot="head" type="application/ld+json" set:html={articleSchemaJson} />
+
   <!-- Hero Image -->
   {post.data.heroImage && (
     <div class="w-full aspect-[21/9] overflow-hidden bg-sage-100">

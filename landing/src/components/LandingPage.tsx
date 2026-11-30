@@ -450,7 +450,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onEnterPOS }) => {
       <div className="relative z-20 text-white py-2.5 px-4 text-center text-xs font-semibold flex items-center justify-center gap-2.5" style={{ background: 'linear-gradient(90deg, #3b3733, #588157, #3b3733)', backgroundSize: '200% auto', animation: 'glowPulse 5s infinite' }}>
         <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
         <span>
-          <strong>Saborai POS</strong> — El primer POS en Costa Rica con IA nativa.{' '}
+          <strong>SaborAI POS</strong> — Punto de venta con IA para restaurantes en Costa Rica.{' '}
           <button onClick={() => { const el = document.getElementById('pricing'); if(el) el.scrollIntoView({ behavior: 'smooth' }); }} className="underline underline-offset-2 font-bold hover:no-underline">
             Prueba gratis 14 días
           </button>
@@ -518,8 +518,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onEnterPOS }) => {
             </div>
 
             <h1 className="lp-slide-up text-4xl sm:text-6xl lg:text-7xl font-black tracking-tight leading-[1.1] mb-6 text-[#3b3733]" style={{ animationDelay: '.1s' }}>
-              El primer POS gastronómico <br className="hidden sm:block" />
-              impulsado por <span className="lp-grad-text">Inteligencia Artificial</span>
+              POS gastronómico para restaurantes en Costa Rica <br className="hidden sm:block" />
+              con <span className="lp-grad-text">Inteligencia Artificial</span>
             </h1>
 
             <p className="lp-slide-up text-lg sm:text-xl text-[#6b686d] mb-8 max-w-3xl mx-auto leading-relaxed" style={{ animationDelay: '.2s' }}>
@@ -773,6 +773,34 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onEnterPOS }) => {
                 </button>
               </div>
             ))}
+          </div>
+        </section>
+
+        {/* FAQ */}
+        <section id="faq" aria-labelledby="faq-title" className="py-24 bg-[#f4f7f0] border-y border-[#a9b994]/20">
+          <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div className="text-center mb-10">
+              <h2 id="faq-title" className="text-3xl sm:text-4xl font-black text-[#3b3733]">Preguntas frecuentes sobre SaborAI POS</h2>
+              <p className="mt-3 text-[#6b686d]">Respuestas rápidas para restaurantes en Costa Rica.</p>
+            </div>
+            <div className="space-y-3">
+              <details className="rounded-2xl border border-[#a9b994]/30 bg-white p-5 shadow-sm">
+                <summary className="cursor-pointer font-bold text-[#3b3733]">¿Qué es SaborAI POS?</summary>
+                <p className="mt-3 text-sm leading-relaxed text-[#6b686d]">SaborAI POS es una plataforma de punto de venta para restaurantes que reúne ventas, mesas, comandas, inventario y facturación electrónica en un solo sistema.</p>
+              </details>
+              <details className="rounded-2xl border border-[#a9b994]/30 bg-white p-5 shadow-sm">
+                <summary className="cursor-pointer font-bold text-[#3b3733]">¿SaborAI POS está enfocado en restaurantes de Costa Rica?</summary>
+                <p className="mt-3 text-sm leading-relaxed text-[#6b686d]">Sí. SaborAI POS está enfocado en restaurantes de Costa Rica e incluye funciones de facturación electrónica para Hacienda/DGT. El restaurante debe configurar sus datos fiscales y revisar los requisitos vigentes.</p>
+              </details>
+              <details className="rounded-2xl border border-[#a9b994]/30 bg-white p-5 shadow-sm">
+                <summary className="cursor-pointer font-bold text-[#3b3733]">¿Puedo probar SaborAI POS antes de elegir un plan?</summary>
+                <p className="mt-3 text-sm leading-relaxed text-[#6b686d]">Sí. SaborAI POS ofrece una prueba gratis de 14 días. En la sección de precios puedes revisar los planes y comenzar el registro.</p>
+              </details>
+              <details className="rounded-2xl border border-[#a9b994]/30 bg-white p-5 shadow-sm">
+                <summary className="cursor-pointer font-bold text-[#3b3733]">¿Qué hace Nyza Copilot?</summary>
+                <p className="mt-3 text-sm leading-relaxed text-[#6b686d]">Nyza Copilot ayuda con tareas de operación gastronómica, como atender comandas por voz y consultar información sobre inventario y rentabilidad.</p>
+              </details>
+            </div>
           </div>
         </section>
 

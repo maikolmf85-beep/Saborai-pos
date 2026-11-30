@@ -11,9 +11,30 @@ const legalDocument = pathname === '/privacy-policy'
     ? 'terms'
     : null;
 
-if (legalDocument) {
-  document.title = `${legalDocument === 'privacy' ? 'Política de Privacidad' : 'Condiciones de Servicio'} | Saborai POS`;
-}
+const pageSeo = legalDocument === 'privacy'
+  ? {
+      title: 'Política de Privacidad | SaborAI POS',
+      description: 'Consulta cómo SaborAI POS trata y protege la información relacionada con su plataforma, sitio web y canales de soporte en Costa Rica.',
+    }
+  : legalDocument === 'terms'
+    ? {
+        title: 'Condiciones de Servicio | SaborAI POS',
+        description: 'Consulta las condiciones de uso de SaborAI POS, su prueba, pagos, funciones de inteligencia artificial y responsabilidades del usuario.',
+      }
+  : {
+      title: 'SaborAI POS para restaurantes en Costa Rica | POS con IA',
+      description: 'SaborAI POS ayuda a restaurantes de Costa Rica a gestionar ventas, mesas, comandas, inventario y facturación electrónica con inteligencia artificial.',
+    };
+
+const canonicalUrl = `https://saborai.site${pathname === '/' ? '/' : pathname}`;
+document.title = pageSeo.title;
+document.querySelector<HTMLLinkElement>('link[rel="canonical"]')?.setAttribute('href', canonicalUrl);
+document.querySelector<HTMLMetaElement>('meta[name="description"]')?.setAttribute('content', pageSeo.description);
+document.querySelector<HTMLMetaElement>('meta[property="og:url"]')?.setAttribute('content', canonicalUrl);
+document.querySelector<HTMLMetaElement>('meta[property="og:title"]')?.setAttribute('content', pageSeo.title);
+document.querySelector<HTMLMetaElement>('meta[property="og:description"]')?.setAttribute('content', pageSeo.description);
+document.querySelector<HTMLMetaElement>('meta[name="twitter:title"]')?.setAttribute('content', pageSeo.title);
+document.querySelector<HTMLMetaElement>('meta[name="twitter:description"]')?.setAttribute('content', pageSeo.description);
 
 function App() {
   if (legalDocument) {

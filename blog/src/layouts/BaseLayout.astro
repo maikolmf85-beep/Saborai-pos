@@ -31,8 +31,9 @@ const {
 
 const siteTitle = 'SaborAI Blog';
 const fullTitle = title === siteTitle ? title : `${title} | ${siteTitle}`;
-const canonical = canonicalUrl || Astro.url.href;
-const ogImage = new URL(image, Astro.site).href;
+const siteUrl = Astro.site ?? new URL('https://blog.saborai.site');
+const canonical = new URL(canonicalUrl || Astro.url.pathname, siteUrl).href;
+const ogImage = new URL(image, siteUrl).href;
 const metaKeywords = [...keywords, ...tags];
 
 // Google Analytics Measurement ID - Replace with your actual GA4 ID
@@ -54,7 +55,7 @@ const GA_ID = import.meta.env.PUBLIC_GA_ID || 'G-XXXXXXXXXX';
     <link rel="canonical" href={canonical} />
     {noindex && <meta name="robots" content="noindex, nofollow" />}
     {!noindex && <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />}
-    <meta name="googlebot" content="index, follow" />
+    <meta name="googlebot" content={noindex ? 'noindex, nofollow' : 'index, follow'} />
 
     <!-- ══════ Geo & Language ══════ -->
     <meta name="geo.region" content="CR" />
@@ -154,14 +155,6 @@ const GA_ID = import.meta.env.PUBLIC_GA_ID || 'G-XXXXXXXXXX';
           "@type": "ImageObject",
           "url": "https://blog.saborai.site/assets/logos/finales/Logotipoweb.png"
         }
-      },
-      "potentialAction": {
-        "@type": "SearchAction",
-        "target": {
-          "@type": "EntryPoint",
-          "urlTemplate": "https://blog.saborai.site/buscar?q={search_term_string}"
-        },
-        "query-input": "required name=search_term_string"
       },
       "inLanguage": "es-CR"
     })} />
@@ -319,8 +312,8 @@ const GA_ID = import.meta.env.PUBLIC_GA_ID || 'G-XXXXXXXXXX';
             © {new Date().getFullYear()} SaborAI POS. Todos los derechos reservados. Costa Rica 🇨🇷
           </p>
           <div class="flex items-center gap-4 text-xs text-white/40">
-            <a href="/politica-privacidad" class="hover:text-white/70 transition-colors">Privacidad</a>
-            <a href="/terminos" class="hover:text-white/70 transition-colors">Términos</a>
+            <a href="https://saborai.site/privacy-policy" class="hover:text-white/70 transition-colors">Privacidad</a>
+            <a href="https://saborai.site/terms-of-service" class="hover:text-white/70 transition-colors">Términos</a>
           </div>
         </div>
       </div>

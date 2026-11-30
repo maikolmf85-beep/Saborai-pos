@@ -93,7 +93,7 @@ const formatDate = (date: Date) =>
         >
           {featuredPost.data.heroImage && (
             <div class="relative z-10 -mx-6 -mt-6 mb-6 aspect-[16/8] overflow-hidden bg-sage-100 sm:-mx-8 sm:-mt-8">
-              <img src={featuredPost.data.heroImage} alt="" aria-hidden="true" class="h-full w-full object-cover" loading="eager" decoding="async" />
+              <img src={featuredPost.data.heroImage} alt={featuredPost.data.heroImageAlt || featuredPost.data.title} class="h-full w-full object-cover" loading="eager" decoding="async" />
             </div>
           )}
           <div aria-hidden="true" class="pointer-events-none absolute -right-14 -top-14 z-0 h-48 w-48 rounded-full bg-sage-100"></div>
