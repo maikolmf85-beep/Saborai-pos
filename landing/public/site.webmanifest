@@ -1,0 +1,20 @@
+{
+  "id": "/",
+  "name": "Saborai POS",
+  "short_name": "Saborai",
+  "description": "Punto de venta inteligente para restaurantes.",
+  "lang": "es-CR",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#fcfeff",
+  "theme_color": "#3b3733",
+  "icons": [
+    {
+      "src": "/assets/logos/brand-refresh/NewIsotipoprincipal.png",
+      "sizes": "any",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
