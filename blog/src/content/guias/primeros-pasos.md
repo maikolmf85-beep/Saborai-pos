@@ -63,4 +63,4 @@ Si tienes área de mesas:
 
 - [Configura tu facturación electrónica](/guias/facturacion-electronica)
 - [Aprende a usar el control de mesas](/guias/control-de-mesas)
-- [Activa el módulo de cocina](/guias/modulo-cocina)
+- [Consulta la guía de control de inventario](/guias/control-de-inventario)
