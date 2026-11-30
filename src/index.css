@@ -735,12 +735,15 @@
 }
 
 .pos-sidebar-copilot {
-  border: 1px solid rgb(169 185 148 / 20%);
+  border: 1px solid transparent;
   border-radius: 8px;
-  background: rgb(169 185 148 / 6%);
+  background: transparent;
   color: #a9b994;
 }
-
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-copilot {
+  border-color: rgb(169 185 148 / 20%);
+  background: rgb(169 185 148 / 6%);
+}
 .pos-sidebar-copilot:hover {
   border-color: rgb(169 185 148 / 38%);
   background: rgb(169 185 148 / 10%);

@@ -86,7 +86,7 @@ const NavVerticalItem: React.FC<NavItemProps> = ({
   } else if (variant === 'success') {
     styleClasses = 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25 hover:text-emerald-300';
   } else if (variant === 'accent') {
-    styleClasses = 'bg-[#a9b994]/20 text-[#a9b994] border border-[#a9b994]/40 hover:bg-[#a9b994]/30 hover:text-white';
+    styleClasses = 'text-[#a9b994] hover:text-white hover:bg-white/[0.045]';
   }
 
   return (
@@ -97,7 +97,6 @@ const NavVerticalItem: React.FC<NavItemProps> = ({
         onClick={onClick}
         aria-label={label}
         aria-current={isActive ? 'page' : undefined}
-        title={label}
         className={`pos-sidebar-nav-button relative flex h-11 w-full items-center overflow-hidden text-left transition-colors duration-200 cursor-pointer ${styleClasses} ${className}`}
       >
         {isActive && <span aria-hidden="true" className="pos-sidebar-active-indicator" />}
@@ -188,7 +187,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* Header del Menú Desplegable */}
             <div className="flex items-center justify-between pb-3.5 mb-3.5 border-b border-stone-800">
               <div className="flex items-center gap-2.5">
-                <BrandLogo variant="isotype" size="sm" className="brightness-0 invert" />
+                <BrandLogo variant="isotype" size="sm" tone="light" />
                 <div>
                   <h3 className="font-black text-sm text-white">SaborAI POS</h3>
                   <p className="text-[11px] text-[#a9b994] font-medium truncate max-w-[170px]">{tenant.name}</p>
@@ -520,7 +519,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               className="pos-sidebar-brand flex h-11 flex-1 items-center rounded-md border text-white transition-colors duration-200 cursor-pointer"
             >
               <span className="flex h-8 w-8 shrink-0 items-center justify-center">
-                <BrandLogo variant="isotype" size="sm" className="brightness-0 invert" />
+                <BrandLogo variant="isotype" size="sm" tone="light" />
               </span>
               <span className="sidebar-copy flex min-w-0 flex-col items-start">
                 <span className="text-sm font-extrabold text-white">SaborAI POS</span>
