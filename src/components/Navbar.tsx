@@ -22,6 +22,7 @@ import {
   Calculator,
   Menu,
   X,
+  Pin,
 } from 'lucide-react';
 import { TenantInfo, UserProfile } from '../types';
 
@@ -30,8 +31,6 @@ export type ActiveTab = 'pos' | 'kds' | 'billing' | 'landing' | 'menu' | 'report
 interface NavbarProps {
   activeTab: ActiveTab;
   setActiveTab: (tab: ActiveTab) => void;
-  isSidebarCollapsed: boolean;
-  onToggleSidebar: (collapsed: boolean) => void;
   tenant: TenantInfo;
   user: UserProfile | null;
   onLogout: () => void;
@@ -63,7 +62,6 @@ interface NavItemProps {
   isActive?: boolean;
   variant?: 'default' | 'accent' | 'warning' | 'danger' | 'success';
   className?: string;
-  collapsed?: boolean;
 }
 
 const NavVerticalItem: React.FC<NavItemProps> = ({
@@ -75,8 +73,7 @@ const NavVerticalItem: React.FC<NavItemProps> = ({
   badge,
   isActive = false,
   variant = 'default',
-  className = '',
-  collapsed = false
+  className = ''
 }) => {
   let styleClasses = 'text-[#fcfeff]/70 hover:text-white hover:bg-white/[0.045]';
 
@@ -93,31 +90,29 @@ const NavVerticalItem: React.FC<NavItemProps> = ({
   }
 
   return (
-    <div className="relative flex items-center justify-center sm:justify-start w-auto sm:w-full my-0 sm:my-0.5 px-0 sm:px-2">
+    <div className="relative w-full my-0.5 px-2">
       <button
         id={id}
         type="button"
         onClick={onClick}
+        aria-label={label}
         aria-current={isActive ? 'page' : undefined}
-        className={`group/nav-item relative w-12 h-12 sm:min-h-11 sm:w-full sm:min-w-0 rounded-lg flex items-center justify-center ${collapsed ? 'sm:px-0 sm:justify-center' : 'sm:px-2.5 sm:justify-start'} transition-[background-color,color,transform] duration-200 ease-out sm:hover:translate-x-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#a9b994]/70 focus-visible:ring-offset-2 focus-visible:ring-offset-black motion-reduce:transition-none cursor-pointer ${styleClasses} ${className}`}
         title={label}
+        className={`pos-sidebar-nav-button relative flex h-11 w-full items-center overflow-hidden text-left transition-colors duration-200 cursor-pointer ${styleClasses} ${className}`}
       >
-        {isActive && <span aria-hidden="true" className="absolute left-0 top-2.5 bottom-2.5 w-0.5 bg-[#a9b994]" />}
-        <div className="relative flex items-center justify-center shrink-0 w-6 h-6">
+        {isActive && <span aria-hidden="true" className="pos-sidebar-active-indicator" />}
+        <span className="pos-sidebar-icon relative flex h-6 w-6 shrink-0 items-center justify-center">
           {icon}
           {badge}
-        </div>
-        
-        <div className={`hidden sm:flex min-w-0 flex-col items-start overflow-hidden whitespace-nowrap transition-[width,margin,opacity,transform] duration-[240ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${collapsed ? 'ml-0 opacity-0 w-0 translate-x-1' : 'ml-3 opacity-100 w-44 translate-x-0'}`}>
-          <div className="flex items-center gap-1.5">
-            <span className="text-sm font-bold">{label}</span>
-          </div>
+        </span>
+        <span className="sidebar-copy flex min-w-0 flex-col items-start">
+          <span className="text-sm font-semibold leading-5">{label}</span>
           {sublabel && (
-            <span className="text-[10px] text-stone-400 mt-0.5 block truncate w-full text-left">
+            <span className="mt-0.5 block w-full truncate text-left text-[10px] leading-4 text-stone-400">
               {sublabel}
             </span>
           )}
-        </div>
+        </span>
       </button>
     </div>
   );
@@ -126,8 +121,6 @@ const NavVerticalItem: React.FC<NavItemProps> = ({
 export const Navbar: React.FC<NavbarProps> = ({
   activeTab,
   setActiveTab,
-  isSidebarCollapsed,
-  onToggleSidebar,
   tenant,
   user,
   onLogout,
@@ -149,6 +142,24 @@ export const Navbar: React.FC<NavbarProps> = ({
   activeRegisterName
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [isSidebarPinned, setIsSidebarPinned] = useState(() => {
+    try {
+      return window.localStorage.getItem('saborai_pos_sidebar_pinned') === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleSidebarPin = () => {
+    const nextPinned = !isSidebarPinned;
+    setIsSidebarPinned(nextPinned);
+    try {
+      if (nextPinned) window.localStorage.setItem('saborai_pos_sidebar_pinned', 'true');
+      else window.localStorage.removeItem('saborai_pos_sidebar_pinned');
+    } catch {
+      // La preferencia sigue funcionando en esta sesión si el storage está bloqueado.
+    }
+  };
 
   const handleMobileNavClick = (tab: ActiveTab) => {
     setActiveTab(tab);
@@ -177,7 +188,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* Header del Menú Desplegable */}
             <div className="flex items-center justify-between pb-3.5 mb-3.5 border-b border-stone-800">
               <div className="flex items-center gap-2.5">
-                <BrandLogo variant="isotype" size="sm" tone="light" />
+                <BrandLogo variant="isotype" size="sm" className="brightness-0 invert" />
                 <div>
                   <h3 className="font-black text-sm text-white">SaborAI POS</h3>
                   <p className="text-[11px] text-[#a9b994] font-medium truncate max-w-[170px]">{tenant.name}</p>
@@ -495,49 +506,46 @@ export const Navbar: React.FC<NavbarProps> = ({
       {/* 2. ESCRITORIO / TABLET: SIDEBAR VERTICAL ORIGINAL        */}
       {/* ======================================================== */}
       <aside
-        onMouseEnter={() => {
-          if (isSidebarCollapsed) onToggleSidebar(false);
-        }}
-        onMouseLeave={() => {
-          if (!isSidebarCollapsed) onToggleSidebar(true);
-        }}
-        className={`group/sidebar hidden sm:flex fixed sm:absolute top-0 left-0 ${isSidebarCollapsed ? 'w-[68px]' : 'w-[280px]'} h-screen bg-black text-[#fcfeff] flex-col justify-between items-start py-2 border-r border-white/10 shadow-[8px_0_32px_rgba(0,0,0,0.32)] z-50 overflow-y-auto overflow-x-hidden transition-[width,box-shadow,border-color] duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none scrollbar-none`}
+        className={`pos-sidebar hidden sm:flex group/sidebar fixed left-0 top-0 bottom-0 h-screen text-white flex-col justify-between items-start py-3 border-r border-white/[0.07] z-50 overflow-y-auto overflow-x-hidden ${isSidebarPinned ? 'is-pinned' : ''}`}
         aria-label="Navegación vertical SaborAI POS"
-        data-sidebar-state={isSidebarCollapsed ? 'collapsed' : 'expanded'}
       >
         {/* Top Group: Brand Logo & Operational Modules */}
         <div className="w-full h-auto flex flex-col items-start gap-0">
           {/* Brand Isotype / Logo */}
-          <div className="flex w-full items-center px-2 mb-2">
+          <div className="pos-sidebar-header flex relative items-center w-full gap-1 px-2 mb-2">
             <button
               type="button"
               onClick={() => setActiveTab('pos')}
               aria-label="Ir a Mesas y Salones"
-              className={`h-12 min-w-0 w-full rounded-2xl flex items-center overflow-hidden ${isSidebarCollapsed ? 'justify-center px-0' : 'justify-start px-3'} bg-white/[0.03] border border-white/[0.08] hover:border-[#a9b994]/60 transition-[background-color,border-color,box-shadow] duration-200 cursor-pointer shadow-sm`}
-              title="SaborAI POS"
+              className="pos-sidebar-brand flex h-11 flex-1 items-center rounded-md border text-white transition-colors duration-200 cursor-pointer"
             >
-              <div className="w-10 h-10 shrink-0 flex items-center justify-center">
-                <BrandLogo variant="isotype" size="sm" tone="light" />
-              </div>
-
-              <div className={`min-w-0 flex flex-col items-start overflow-hidden whitespace-nowrap transition-[width,margin,opacity] duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] delay-75 motion-reduce:transition-none ${isSidebarCollapsed ? 'ml-0 opacity-0 w-0' : 'ml-3 opacity-100 w-40'}`}>
-                <span className="font-extrabold text-white text-sm">SaborAI POS</span>
-                <span className="text-[10px] text-[#fcfeff]/60 mt-0.5 truncate w-full text-left">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center">
+                <BrandLogo variant="isotype" size="sm" className="brightness-0 invert" />
+              </span>
+              <span className="sidebar-copy flex min-w-0 flex-col items-start">
+                <span className="text-sm font-extrabold text-white">SaborAI POS</span>
+                <span className="mt-0.5 w-full truncate text-left text-[10px] text-stone-400">
                   {tenant.name}
                 </span>
-              </div>
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={toggleSidebarPin}
+              aria-label={isSidebarPinned ? 'Desanclar menú lateral' : 'Anclar menú lateral'}
+              aria-pressed={isSidebarPinned}
+              className="pos-sidebar-pin flex h-7 items-center justify-center rounded-md text-stone-400 hover:bg-white/[0.06] hover:text-[#a9b994]"
+            >
+              <Pin className={`h-4 w-4 transition-transform duration-200 ${isSidebarPinned ? 'rotate-45 text-[#a9b994]' : ''}`} />
             </button>
           </div>
-
-          <div className="w-full px-4 my-1.5 opacity-0 group-hover/sidebar:opacity-100 transition-opacity duration-300">
-            <div className="w-full h-[1px] bg-stone-800/80" />
-          </div>
+          <div className="pos-sidebar-separator w-full" aria-hidden="true" />
 
           {/* Operational Modules Navigation */}
           <div id="desktop-primary-navigation" className="w-full flex flex-col justify-start items-start gap-0.5">
+            <div className="pos-sidebar-section-label mt-2 mb-1">Operación</div>
             {/* Mesas y Salones */}
             <NavVerticalItem
-              collapsed={isSidebarCollapsed}
               id="nav-tab-pos"
               onClick={() => setActiveTab('pos')}
               icon={<LayoutGrid className="w-5 h-5 transition-transform group-hover:scale-105" />}
@@ -549,8 +557,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* Venta Rápida / Para Llevar (Mostrador) */}
             {onQuickTakeaway && (
               <NavVerticalItem
-                collapsed={isSidebarCollapsed}
-                id="nav-tab-takeaway"
+                  id="nav-tab-takeaway"
                 onClick={onQuickTakeaway}
                 icon={<ShoppingBag className="w-5 h-5 text-stone-400" />}
                 label="Para Llevar"
@@ -561,8 +568,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {onOpenExecutiveOrder && ['ADMIN', 'CAJERO', 'SALONERO_CAJA'].includes(user?.role || '') && (
               <NavVerticalItem
-                collapsed={isSidebarCollapsed}
-                id="nav-executive-order"
+                  id="nav-executive-order"
                 onClick={onOpenExecutiveOrder}
                 icon={<BriefcaseBusiness className="w-5 h-5 text-[#a9b994]" />}
                 label="Comanda Ejecutiva"
@@ -573,8 +579,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {onOpenEmployeeCreditLedger && ['ADMIN', 'CAJERO', 'SALONERO_CAJA'].includes(user?.role || '') && (
               <NavVerticalItem
-                collapsed={isSidebarCollapsed}
-                id="nav-employee-credit-ledger"
+                  id="nav-employee-credit-ledger"
                 onClick={onOpenEmployeeCreditLedger}
                 icon={<History className="w-5 h-5 text-emerald-400" />}
                 label="Registro de consumo"
@@ -584,7 +589,6 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {/* Cocina & Bar KDS */}
             <NavVerticalItem
-              collapsed={isSidebarCollapsed}
               id="nav-tab-kds"
               onClick={() => setActiveTab('kds')}
               icon={<ChefHat className="w-5 h-5 transition-transform group-hover:scale-105" />}
@@ -594,11 +598,11 @@ export const Navbar: React.FC<NavbarProps> = ({
               badge={tenant.plan === 'express' ? <span className="absolute -top-1 -right-1 text-[8px] font-bold bg-stone-800 text-stone-300 px-1 rounded-sm border border-stone-700">PRO</span> : undefined}
             />
 
+            <div className="pos-sidebar-section-label mt-2 mb-1">Catálogo y caja</div>
             {/* Menú y Catálogo */}
             {user?.role === 'ADMIN' && (
               <NavVerticalItem
-                collapsed={isSidebarCollapsed}
-                id="nav-tab-menu"
+                  id="nav-tab-menu"
                 onClick={() => setActiveTab('menu')}
                 icon={<UtensilsCrossed className="w-5 h-5 transition-transform group-hover:scale-105" />}
                 label="Platillos & Menú"
@@ -609,7 +613,6 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {/* Caja & Facturación */}
             <NavVerticalItem
-              collapsed={isSidebarCollapsed}
               id="nav-tab-billing"
               onClick={() => setActiveTab('billing')}
               icon={<Receipt className="w-5 h-5 transition-transform group-hover:scale-105" />}
@@ -621,8 +624,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             {/* Reportes */}
             {['ADMIN', 'CAJERO'].includes(user?.role || '') && (
               <NavVerticalItem
-                collapsed={isSidebarCollapsed}
-                id="nav-tab-reports"
+                  id="nav-tab-reports"
                 onClick={() => setActiveTab('reports')}
                 icon={<TrendingUp className="w-5 h-5 transition-transform group-hover:scale-105" />}
                 label="Métricas & Reportes"
@@ -632,16 +634,14 @@ export const Navbar: React.FC<NavbarProps> = ({
             )}
           </div>
 
-          <div className="w-full px-4 my-1.5 opacity-0 group-hover/sidebar:opacity-100 transition-opacity duration-300">
-            <div className="w-full h-[1px] bg-stone-800/80" />
-          </div>
+          <div className="pos-sidebar-separator w-full" aria-hidden="true" />
+          <div className="pos-sidebar-section-label mt-2 mb-1">Caja</div>
 
           {/* Cash Drawer & Shift Management */}
           <div className="flex w-full flex-col items-start gap-0.5">
             {['ADMIN', 'CAJERO', 'SALONERO_CAJA'].includes(user?.role || '') && onOpenCashShift && (
               <NavVerticalItem
-                collapsed={isSidebarCollapsed}
-                id="nav-shift-btn"
+                  id="nav-shift-btn"
                 onClick={() => onOpenCashShift(isShiftOpen ? 'status' : 'status')}
                 icon={<Calculator className="w-5 h-5" />}
                 label={isShiftOpen ? "Turno de Caja Abierto" : "Turno Cerrado"}
@@ -652,7 +652,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                     className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
                       isShiftOpen 
                         ? 'bg-emerald-400 animate-pulse shadow-[0_0_8px_rgba(52,211,153,0.8)]' 
-                        : 'bg-stone-500'
+                        : 'bg-rose-500'
                     }`} 
                   />
                 }
@@ -660,16 +660,14 @@ export const Navbar: React.FC<NavbarProps> = ({
             )}
           </div>
 
-          <div className="w-full px-4 my-1.5 opacity-0 group-hover/sidebar:opacity-100 transition-opacity duration-300">
-            <div className="w-full h-[1px] bg-stone-800/80" />
-          </div>
+          <div className="pos-sidebar-separator w-full" aria-hidden="true" />
+          <div className="pos-sidebar-section-label mt-2 mb-1">Personal</div>
 
           {/* User Management & Quick Switch */}
           <div className="w-full flex flex-col items-start gap-0.5">
             {user && (
               <NavVerticalItem
-                collapsed={isSidebarCollapsed}
-                id="nav-quick-user-switch-btn"
+                  id="nav-quick-user-switch-btn"
                 onClick={onOpenQuickSwitch || onOpenStaffModal || (() => {})}
                 icon={
                   <div className="w-7 h-7 rounded-xl bg-stone-900 text-[#a9b994] font-black text-xs flex items-center justify-center border border-stone-800 group-hover:border-[#a9b994] transition-colors">
@@ -683,8 +681,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
             {user?.role === 'ADMIN' && onOpenStaffModal && (
               <NavVerticalItem
-                collapsed={isSidebarCollapsed}
-                id="nav-register-user-btn"
+                  id="nav-register-user-btn"
                 onClick={onOpenStaffModal}
                 icon={<Users className="w-5 h-5 text-stone-400" />}
                 label="Equipo y Personal"
@@ -697,102 +694,80 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         {/* Bottom Group: AI Copilot, System Tray, Settings & Logout */}
         <div className="w-full flex flex-col items-start gap-1 mt-auto pt-2">
-          
-          {/* Nyza Copilot IA + Learning Hub */}
-          <div className="relative w-full px-2 flex items-center gap-1">
+          <div className="pos-sidebar-separator w-full" aria-hidden="true" />
+          <div className="relative flex w-full items-center gap-1 px-2">
             <button
               id="nav-copilot-btn"
               type="button"
               onClick={onOpenCopilot}
               aria-label="Abrir Nyza Copilot IA"
-              className={`min-w-0 rounded-2xl flex items-center bg-[#a9b994]/15 text-[#a9b994] border border-[#a9b994]/35 hover:bg-[#a9b994]/25 hover:text-white transition-all duration-200 cursor-pointer ${isSidebarCollapsed ? 'w-full h-14 flex-col justify-center gap-0 px-0' : 'flex-1 h-11 justify-start px-2.5'}`}
-              title="Abrir Nyza Copilot IA"
+              className="pos-sidebar-copilot pos-sidebar-nav-button relative flex h-11 w-full items-center overflow-hidden text-left transition-colors duration-200 cursor-pointer"
             >
-              <div className="relative flex items-center justify-center shrink-0 w-6 h-6">
-                <Sparkles className="w-5 h-5 text-[#a9b994]" />
-                <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400 border border-stone-950" />
-              </div>
-              <div className={`flex flex-col items-start overflow-hidden whitespace-nowrap transition-all duration-300 delay-75 ${isSidebarCollapsed ? 'mt-0.5 w-full items-center text-[9px] font-bold leading-none text-white opacity-100' : 'ml-3 min-w-0 w-36 opacity-100'}`}>
-                {isSidebarCollapsed ? (
-                  <span>Nyza</span>
-                ) : (
-                  <>
-                    <span className="text-sm font-bold text-white">Nyza Copilot</span>
-                    <span className="text-[10px] text-[#a9b994] block truncate">Asistente & Autodiagnóstico</span>
-                  </>
-                )}
-              </div>
+              <span className="pos-sidebar-icon relative flex h-6 w-6 shrink-0 items-center justify-center">
+                <Sparkles className="h-5 w-5 text-[#a9b994]" />
+                <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              </span>
+              <span className="sidebar-copy flex min-w-0 flex-col items-start">
+                <span className="text-sm font-semibold text-white">Nyza Copilot</span>
+                <span className="block truncate text-[10px] text-[#a9b994]">Asistente & Autodiagnóstico</span>
+              </span>
             </button>
-
             {onOpenNyzaHub && (
               <button
                 id="nav-nyza-hub-btn"
                 type="button"
                 onClick={onOpenNyzaHub}
-                aria-label="Abrir centro de aprendizaje de Nyza"
-                className={`shrink-0 w-9 h-11 rounded-2xl bg-stone-900 hover:bg-stone-800 border border-stone-800 text-[#a9b994] items-center justify-center transition-all cursor-pointer ${isSidebarCollapsed ? 'hidden' : 'flex'}`}
-                title="Centro de Aprendizaje Global Nyza IA"
+                aria-label="Centro de Aprendizaje Global Nyza IA"
+                className="pos-sidebar-nyza-hub flex h-8 shrink-0 items-center justify-center rounded-md border border-white/[0.07] text-[#a9b994] transition-colors hover:bg-white/[0.05]"
               >
-                <BrainCircuit className="w-4 h-4" />
+                <BrainCircuit className="h-4 w-4" />
               </button>
             )}
           </div>
 
-          {/* Barra Compacta de Estado (Wi-Fi, Sonido y Régimen) */}
           <div className="w-full px-2">
-            <div className={`w-full rounded-2xl bg-stone-900/90 border border-stone-800/80 p-1.5 flex items-center justify-between gap-1 ${isSidebarCollapsed ? 'flex-col' : 'flex-row'}`}>
+            <div className="pos-sidebar-status-panel">
               <button
                 id="nav-network-btn"
                 type="button"
                 onClick={onOpenOfflineModal}
-                aria-label={isOnline ? 'Conectado; ver cola de sincronización' : 'Sin conexión; ver cola de sincronización'}
-                className={`relative min-w-0 h-8 rounded-xl hover:bg-stone-800 flex items-center justify-center gap-1.5 text-xs font-bold transition-colors cursor-pointer ${isSidebarCollapsed ? 'w-full' : 'flex-1'}`}
-                title={isOnline ? "Conectado a la nube (Clic para ver cola)" : "Modo Local Offline"}
+                aria-label={isOnline ? 'Conectado a la nube; ver cola de sincronización' : 'Modo local sin conexión'}
+                className="pos-sidebar-status-button pos-sidebar-network-button text-xs font-semibold"
               >
-                {isOnline ? <Wifi className="w-4 h-4 text-emerald-400 shrink-0" /> : <WifiOff className="w-4 h-4 text-stone-400 shrink-0" />}
-                <span className={`${isSidebarCollapsed ? 'hidden' : 'inline'} text-[11px] text-stone-300 truncate`}>
-                  {isOnline ? 'Online' : 'Offline'}
-                </span>
+                {isOnline ? <Wifi className="h-4 w-4 shrink-0 text-emerald-400" /> : <WifiOff className="h-4 w-4 shrink-0 text-stone-300" />}
+                <span className="sidebar-inline-copy text-[11px] text-stone-300">{isOnline ? 'Online' : 'Offline'}</span>
                 {pendingCount > 0 && (
-                  <span className="px-1.5 py-0.2 bg-stone-700 text-stone-200 text-[9px] font-bold rounded-sm">
-                    {pendingCount}
-                  </span>
+                  <span className="rounded-sm bg-white/10 px-1 text-[9px] font-bold text-stone-200">{pendingCount}</span>
                 )}
               </button>
-
               <button
                 id="nav-sound-btn"
                 type="button"
                 onClick={onToggleMute}
-                aria-label={isMuted ? 'Activar sonidos de la aplicación' : 'Silenciar sonidos de la aplicación'}
+                aria-label={isMuted ? 'Activar sonidos' : 'Silenciar sonidos'}
                 aria-pressed={!isMuted}
-                className={`h-9 rounded-xl hover:bg-stone-800 flex items-center justify-center gap-1 text-xs transition-colors cursor-pointer ${isSidebarCollapsed ? 'w-full flex-col gap-0' : 'flex-1 px-2.5'}`}
-                title={isMuted ? "Activar sonidos de la aplicación" : "Silenciar sonidos de la aplicación"}
+                className="pos-sidebar-status-button pos-sidebar-extra-control text-[10px]"
               >
-                {isMuted ? <VolumeX className="w-4 h-4 text-stone-500" /> : <Volume2 className="w-4 h-4 text-emerald-400" />}
-                <span className={isSidebarCollapsed ? 'text-[9px] leading-none text-stone-300' : 'text-[10px] text-stone-300'}>Sonido</span>
+                {isMuted ? <VolumeX className="h-4 w-4 shrink-0 text-stone-400" /> : <Volume2 className="h-4 w-4 shrink-0 text-emerald-400" />}
+                <span className="sidebar-inline-copy">Sonido</span>
               </button>
-
               {user?.role === 'ADMIN' && (
                 <button
                   id="nav-regime-btn"
                   type="button"
                   onClick={onOpenSettings}
-                  aria-label={tenant.taxRegime === 'SIMPLIFIED' ? 'Régimen fiscal simplificado, IVA 0%' : 'Régimen fiscal tradicional, IVA 13%'}
-                  className={`h-9 rounded-xl hover:bg-stone-800 flex items-center justify-center gap-1 text-[10px] font-bold text-stone-300 transition-colors cursor-pointer ${isSidebarCollapsed ? 'w-full flex-col gap-0 px-0 text-[9px] leading-none' : 'flex-1 px-2.5'}`}
-                  title={tenant.taxRegime === 'SIMPLIFIED' ? "Régimen Simplificado (0% IVA)" : "Régimen Tradicional (13% IVA)"}
+                  aria-label={tenant.taxRegime === 'SIMPLIFIED' ? 'Régimen simplificado, 0% IVA' : 'Régimen tradicional, 13% IVA'}
+                  className="pos-sidebar-status-button pos-sidebar-extra-control text-[10px] font-semibold"
                 >
-                  <Building2 className="w-3.5 h-3.5 text-[#a9b994]" />
-                  <span>{isSidebarCollapsed ? (tenant.taxRegime === 'SIMPLIFIED' ? '0%' : '13%') : (tenant.taxRegime === 'SIMPLIFIED' ? 'IVA 0%' : 'IVA 13%')}</span>
+                  <Building2 className="h-3.5 w-3.5 shrink-0 text-[#a9b994]" />
+                  <span className="sidebar-inline-copy">{tenant.taxRegime === 'SIMPLIFIED' ? '0% IVA' : '13% IVA'}</span>
                 </button>
               )}
             </div>
           </div>
 
-          {/* Settings */}
           {user?.role === 'ADMIN' && (
             <NavVerticalItem
-              collapsed={isSidebarCollapsed}
               id="nav-settings-btn"
               onClick={onOpenSettings}
               icon={<SettingsIcon className="w-5 h-5" />}
@@ -800,18 +775,13 @@ export const Navbar: React.FC<NavbarProps> = ({
               sublabel="Impresoras, cajas y Hacienda DGT"
             />
           )}
-
-          {/* Logout Button */}
           <NavVerticalItem
-            collapsed={isSidebarCollapsed}
             id="nav-logout-btn"
             onClick={onLogout}
             icon={<LogOut className="w-5 h-5" />}
             label="Cerrar Sesión"
             sublabel="Salir del punto de venta"
-            variant="danger"
           />
-
         </div>
       </aside>
     </>

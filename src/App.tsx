@@ -987,7 +987,6 @@ export function App() {
   }, [tables, tenant.zones, tenant.id, branchScopedCloud, activeBranchId, branchSyncRevision, addNotification]);
 
   const [selectedTableForOrder, setSelectedTableForOrder] = useState<Table | null>(null);
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(true);
   const [isCopilotOpen, setIsCopilotOpen] = useState(false);
   const [isNyzaHubOpen, setIsNyzaHubOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -2170,8 +2169,6 @@ export function App() {
       
       {/* Navbar: Bottom on mobile, Vertical on Desktop */}
       <Navbar
-        isSidebarCollapsed={isSidebarCollapsed}
-        onToggleSidebar={collapsed => setIsSidebarCollapsed(collapsed)}
         activeTab={activeTab}
         setActiveTab={(tab) => {
           setActiveTab(tab);
@@ -2208,11 +2205,9 @@ export function App() {
         activeRegisterName={cashShiftService.getCurrentRegister().name}
       />
 
-      {/* Spacer to push content because Navbar is absolute/fixed */}
-      <div className={`hidden sm:block ${isSidebarCollapsed ? 'w-[68px]' : 'w-[280px]'} h-full shrink-0 z-0 bg-[#3b3733]/10 transition-[width] duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none`}></div>
 
       {/* Main Workspace Container */}
-      <div className="flex-1 h-full min-w-0 flex flex-col overflow-hidden relative pb-16 sm:pb-0">
+      <div className="flex-1 h-full min-w-0 flex flex-col overflow-hidden relative pb-16 sm:pb-0 sm:ml-[78px]">
         {/* Demo Mode Banner */}
         {subscription?.mode === 'DEMO' && activeTab !== 'landing' && (
           <div className="bg-gradient-to-r from-stone-800 to-stone-700 text-white px-4 py-2 text-xs font-medium flex items-center justify-between shadow-sm shrink-0 gap-3">

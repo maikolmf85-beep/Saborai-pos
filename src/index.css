@@ -544,6 +544,326 @@
   }
 }
 
+/* Sidebar desktop: overlay estable, labels de una línea y expansión sin layout shift. */
+.pos-sidebar {
+  width: 78px;
+  background: #111621;
+  border-color: rgb(255 255 255 / 7%);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 28%);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: width 320ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease, backdrop-filter 220ms ease;
+  transition-delay: 0ms;
+  scrollbar-width: none;
+}
+
+.pos-sidebar::-webkit-scrollbar {
+  display: none;
+}
+
+.pos-sidebar:hover,
+.pos-sidebar:focus-within,
+.pos-sidebar.is-pinned {
+  width: 288px;
+  background: rgb(17 22 33 / 92%);
+  box-shadow: 20px 0 50px rgb(0 0 0 / 65%);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  transition-delay: 60ms;
+}
+
+.pos-sidebar.is-pinned {
+  transition-delay: 0ms;
+}
+
+.pos-sidebar-header {
+  min-height: 48px;
+}
+
+.pos-sidebar-brand {
+  min-width: 0;
+  justify-content: center;
+  padding-inline: 0;
+  overflow: hidden;
+  border-color: rgb(255 255 255 / 7%);
+  background: transparent;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-brand {
+  justify-content: flex-start;
+  padding-inline: 8px;
+  background: rgb(255 255 255 / 3%);
+}
+
+.pos-sidebar-pin {
+  width: 0;
+  max-width: 0;
+  flex: 0 0 auto;
+  overflow: hidden;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: width 200ms ease, max-width 200ms ease, opacity 160ms ease, color 160ms ease, background-color 160ms ease;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-pin {
+  width: 28px;
+  max-width: 28px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pos-sidebar-nav-button {
+  justify-content: center;
+  padding-inline: 0;
+  color: #b8bec9;
+  border-radius: 6px;
+}
+
+.pos-sidebar-nav-button:hover {
+  color: #fff;
+  background: rgb(255 255 255 / 4%);
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-nav-button {
+  justify-content: flex-start;
+  padding-inline: 12px;
+}
+
+.pos-sidebar-nav-button[aria-current='page'] {
+  color: #fff;
+  background: rgb(255 255 255 / 6%);
+  font-weight: 600;
+}
+
+.pos-sidebar-active-indicator {
+  position: absolute;
+  inset-block: 9px;
+  left: 0;
+  width: 2px;
+  border-radius: 0 2px 2px 0;
+  background: linear-gradient(180deg, #a9b994 0%, #588157 100%);
+  box-shadow: 0 0 8px rgb(169 185 148 / 32%);
+}
+
+.pos-sidebar-icon {
+  flex: 0 0 24px;
+  transition: transform 180ms ease, color 180ms ease;
+}
+
+.pos-sidebar-nav-button:hover .pos-sidebar-icon {
+  transform: scale(1.04);
+}
+
+.sidebar-copy {
+  display: flex;
+  min-width: 0;
+  max-width: 0;
+  margin-left: 0;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateX(-10px);
+  white-space: nowrap;
+  transition: max-width 240ms cubic-bezier(0.22, 1, 0.36, 1), margin-left 200ms ease, opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition-delay: 0ms;
+  pointer-events: none;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .sidebar-copy {
+  max-width: 224px;
+  margin-left: 12px;
+  opacity: 1;
+  transform: translateX(0);
+  transition-delay: 50ms;
+  pointer-events: auto;
+}
+
+.sidebar-copy > *,
+.sidebar-copy span {
+  white-space: nowrap;
+}
+
+.pos-sidebar-section-label,
+.pos-sidebar-separator {
+  max-height: 0;
+  overflow: hidden;
+  opacity: 0;
+  transition: max-height 200ms ease, opacity 180ms ease, margin 180ms ease;
+  transition-delay: 0ms;
+}
+
+.pos-sidebar-section-label {
+  padding-inline: 12px;
+  margin-block: 0;
+  color: #78818e;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-section-label,
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-separator {
+  max-height: 24px;
+  opacity: 1;
+  transition-delay: 50ms;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-section-label {
+  margin-block: 8px 4px;
+}
+
+.pos-sidebar-separator {
+  position: relative;
+  height: 1px;
+  margin-block: 0;
+  background: transparent;
+}
+
+.pos-sidebar-separator::before {
+  position: absolute;
+  inset-inline: 16px;
+  top: 0;
+  height: 1px;
+  background: rgb(255 255 255 / 7%);
+  content: '';
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-separator {
+  margin-block: 6px;
+}
+
+.pos-sidebar-copilot {
+  border: 1px solid rgb(169 185 148 / 20%);
+  border-radius: 8px;
+  background: rgb(169 185 148 / 6%);
+  color: #a9b994;
+}
+
+.pos-sidebar-copilot:hover {
+  border-color: rgb(169 185 148 / 38%);
+  background: rgb(169 185 148 / 10%);
+  color: #fff;
+}
+
+.pos-sidebar-status-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid rgb(255 255 255 / 6%);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 2%);
+  transition: padding 180ms ease, border-color 180ms ease;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-status-panel {
+  flex-direction: row;
+  padding: 4px;
+  border-color: rgb(255 255 255 / 8%);
+}
+
+.pos-sidebar-status-button {
+  display: flex;
+  min-width: 0;
+  height: 30px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  overflow: hidden;
+  border-radius: 5px;
+  color: #c5cbd4;
+  transition: background-color 160ms ease, color 160ms ease, max-width 200ms ease, opacity 160ms ease;
+}
+
+.pos-sidebar-status-button:hover {
+  background: rgb(255 255 255 / 5%);
+  color: #fff;
+}
+
+.pos-sidebar-network-button {
+  width: 100%;
+}
+
+.pos-sidebar-extra-control {
+  width: 0;
+  max-width: 0;
+  height: 0;
+  min-height: 0;
+  flex-basis: 0;
+  padding-inline: 0;
+  padding-block: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-network-button {
+  flex: 1 1 auto;
+  justify-content: flex-start;
+  padding-inline: 8px;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-extra-control {
+  width: auto;
+  max-width: 84px;
+  height: 30px;
+  min-height: 30px;
+  flex-basis: auto;
+  padding-inline: 8px;
+  padding-block: 0;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.sidebar-inline-copy {
+  display: inline-block;
+  max-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  white-space: nowrap;
+  transition: max-width 180ms ease, opacity 160ms ease;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .sidebar-inline-copy {
+  max-width: 72px;
+  opacity: 1;
+}
+
+.pos-sidebar-nyza-hub {
+  width: 0;
+  max-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: width 200ms ease, max-width 200ms ease, opacity 160ms ease;
+}
+
+.pos-sidebar:is(:hover, :focus-within, .is-pinned) .pos-sidebar-nyza-hub {
+  width: 32px;
+  max-width: 32px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.pos-sidebar :focus-visible {
+  outline: 2px solid rgb(169 185 148 / 80%);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pos-sidebar,
+  .pos-sidebar *,
+  .pos-sidebar *::before,
+  .pos-sidebar *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
 /* ======================================================== */
 /* ESTILOS DE IMPRESIÓN PARA TICKETERAS TÉRMICAS POS (80MM / 58MM) */
 /* ======================================================== */
