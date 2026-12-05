@@ -21,12 +21,21 @@ const validInput = {
 
 const vercelConfig = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url), 'utf8'));
 const syncHandler = await readFile(new URL('../api/offline/sync.ts', import.meta.url), 'utf8');
+const creditEndpoint = await readFile(new URL('../api/_utils/employeeCreditEndpoint.ts', import.meta.url), 'utf8');
 
 test('la ruta de crédito se consolida en sync y no agrega una función Vercel', () => {
   const rewrite = vercelConfig.rewrites.find(route => route.source === '/api/employee-credit');
   assert.equal(rewrite?.destination, '/api/offline/sync?action=employee-credit');
   assert.match(syncHandler, /req\.query\.action\s*===\s*'employee-credit'/);
   assert.equal(existsSync(new URL('../api/employee-credit.ts', import.meta.url)), false);
+});
+
+test('la consulta de historial valida período y página sin salir del tenant autenticado', () => {
+  assert.match(creditEndpoint, /requireRole\(auth, res, READ_ROLES\)/);
+  assert.match(creditEndpoint, /\.eq\('tenant_id', auth\.tenantId\)/);
+  assert.match(creditEndpoint, /startTime >= endTime/);
+  assert.match(creditEndpoint, /query\.gte\('created_at', startAt!\)\.lt\('created_at', endAt!\)/);
+  assert.match(creditEndpoint, /query\.range\(offset, offset \+ TRANSACTION_PAGE_SIZE - 1\)/);
 });
 
 test('normaliza montos a céntimos y rechaza valores inválidos', () => {

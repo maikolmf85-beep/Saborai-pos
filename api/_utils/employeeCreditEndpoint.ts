@@ -5,6 +5,7 @@ import { ROLE_PERMISSIONS } from './rolePermissions.js';
 import { recordEmployeeCreditTransaction } from './employeeCredit.js';
 
 const READ_ROLES = ['ADMIN', 'CAJERO', 'SALONERO_CAJA'] as const;
+const TRANSACTION_PAGE_SIZE = 500;
 
 function safeAmount(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 999999999999.99) return 0;
@@ -27,8 +28,21 @@ export async function handleEmployeeCreditRequest(req: VercelRequest, res: Verce
   if (req.method === 'GET') {
     if (!requireRole(auth, res, READ_ROLES)) return;
     const queryTenant = typeof req.query.tenantId === 'string' ? req.query.tenantId : undefined;
+    const startAt = typeof req.query.startAt === 'string' ? req.query.startAt : undefined;
+    const endAt = typeof req.query.endAt === 'string' ? req.query.endAt : undefined;
+    const offsetText = typeof req.query.offset === 'string' ? req.query.offset : undefined;
+    const offset = offsetText === undefined ? 0 : Number(offsetText);
     if (queryTenant && queryTenant !== auth.tenantId) {
       return res.status(403).json({ error: 'El tenant solicitado no coincide con la sesión.' });
+    }
+    const hasDateRange = startAt !== undefined || endAt !== undefined || offsetText !== undefined;
+    if (hasDateRange) {
+      const startTime = Date.parse(startAt || '');
+      const endTime = Date.parse(endAt || '');
+      if (!startAt || !endAt || !Number.isFinite(startTime) || !Number.isFinite(endTime) || startTime >= endTime
+        || (offsetText !== undefined && (!/^\d+$/.test(offsetText) || !Number.isSafeInteger(offset) || offset > 500000))) {
+        return res.status(400).json({ error: 'El rango o la página del historial no son válidos.' });
+      }
     }
 
     const [employeesResult, accountsResult, transactionsResult] = await Promise.all([
@@ -44,12 +58,17 @@ export async function handleEmployeeCreditRequest(req: VercelRequest, res: Verce
         .eq('tenant_id', auth.tenantId)
         .order('employee_name', { ascending: true })
         .limit(250),
-      supabaseAdmin
-        .from('pos_employee_credit_transactions')
-        .select('id, account_id, employee_id, transaction_type, amount, balance_after, order_id, reference, notes, idempotency_key, created_by, created_at')
-        .eq('tenant_id', auth.tenantId)
-        .order('created_at', { ascending: false })
-        .limit(500)
+      (() => {
+        let query = supabaseAdmin
+          .from('pos_employee_credit_transactions')
+          .select('id, account_id, employee_id, transaction_type, amount, balance_after, order_id, reference, notes, idempotency_key, created_by, created_at')
+          .eq('tenant_id', auth.tenantId);
+        if (hasDateRange) query = query.gte('created_at', startAt!).lt('created_at', endAt!);
+        query = query.order('created_at', { ascending: false });
+        return hasDateRange
+          ? query.range(offset, offset + TRANSACTION_PAGE_SIZE - 1)
+          : query.limit(TRANSACTION_PAGE_SIZE);
+      })()
     ]);
 
     if (employeesResult.error || accountsResult.error || transactionsResult.error) {
@@ -88,7 +107,7 @@ export async function handleEmployeeCreditRequest(req: VercelRequest, res: Verce
       createdAt: String(row.created_at || '')
     }));
 
-    return res.status(200).json({ success: true, tenantId: auth.tenantId, accounts, employees, transactions, hasMoreTransactions: transactions.length === 500 });
+    return res.status(200).json({ success: true, tenantId: auth.tenantId, accounts, employees, transactions, hasMoreTransactions: transactions.length === TRANSACTION_PAGE_SIZE });
   }
 
   if (!requireRole(auth, res, ROLE_PERMISSIONS.offlineSync.PAYMENT)) return;
