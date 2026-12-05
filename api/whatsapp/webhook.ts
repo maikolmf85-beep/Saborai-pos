@@ -2,6 +2,8 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import dotenv from 'dotenv';
 import { AIConfigurationError, OpenAIResponsesError, extractResponseText, getOpenAIConfig, requestOpenAIResponse } from '../_utils/openaiResponses.js';
 import { isValidWhatsAppMetaSignature } from '../_utils/whatsappWebhookSecurity.js';
+import { buildNyzaContextMessages } from '../_utils/nyzaOpenAI.js';
+import { renderNyzaRetrievedProductKnowledge, retrieveNyzaGlobalProductKnowledge } from '../_utils/nyzaGlobalProductKnowledge.js';
 import { withNyzaProductGuidance } from '../_utils/nyzaProductGuidance.js';
 
 try {
@@ -35,15 +37,19 @@ async function generateSupportReply(userText: string): Promise<string> {
   }
 
   const instructions = withNyzaProductGuidance(`Eres Nyza, asistente oficial de soporte de SaborAI POS para restaurantes en Costa Rica.
-Responde en español claro, amable y breve. Ayuda con configuración del POS, salones, mesas, turnos, comandas, menú, inventario, facturación electrónica y uso general del sistema.
+Responde en español claro, amable y breve. Para guiar sobre el producto, usa solo la evidencia recuperada y las fuentes verificables incluidas por separado.
 No inventes accesos, precios, estados de cuenta ni soluciones que requieran entrar al restaurante. Nunca pidas contraseñas, tokens, claves de Hacienda ni datos de tarjetas.
 Si el caso requiere revisión humana, dilo claramente y solicita una descripción del problema sin información sensible.
 No afirmes que ejecutaste cambios dentro del POS: por WhatsApp solo puedes orientar.`);
+  const knowledgeContext = renderNyzaRetrievedProductKnowledge(retrieveNyzaGlobalProductKnowledge(userText));
 
   try {
     const response = await requestOpenAIResponse(aiConfig, {
       instructions,
-      input: [{ role: 'user', content: [{ type: 'input_text', text: userText.slice(0, 4000) }] }],
+      input: [
+        ...buildNyzaContextMessages({ knowledgeContext }),
+        { role: 'user', content: [{ type: 'input_text', text: userText.slice(0, 4000) }] }
+      ],
       max_output_tokens: 500
     });
     const text = extractResponseText(response);

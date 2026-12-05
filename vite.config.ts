@@ -97,7 +97,18 @@ export default defineConfig({
       registerType: 'prompt',
       filename: 'sw.js',
       manifestFilename: 'manifest.json',
-      includeAssets: ['favicon.png', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-maskable.png', 'icons/apple-touch-icon.png'],
+      includeAssets: [
+        'favicon.png',
+        'icons/icon-192.png',
+        'icons/icon-512.png',
+        'icons/icon-maskable.png',
+        'icons/apple-touch-icon.png',
+        'assets/brand/isotype-light-bg.png',
+        'assets/brand/isotype-dark-bg.png',
+        'assets/brand/wordmark-color.png',
+        'assets/brand/wordmark-mono.png',
+        'assets/brand/wordmark-dark-bg.png'
+      ],
       manifest: {
         name: 'Saborai POS - Gastronomía Inteligente',
         short_name: 'Saborai POS',
@@ -107,7 +118,7 @@ export default defineConfig({
         scope: '/',
         display: 'standalone',
         orientation: 'any',
-        background_color: '#f4f7f0',
+        background_color: '#f0f0f3',
         theme_color: '#3b3733',
         lang: 'es-CR',
         categories: ['business', 'food', 'productivity'],

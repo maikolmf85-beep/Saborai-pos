@@ -7,23 +7,22 @@ function normalize(text) {
   return text.toLocaleLowerCase('es-CR').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
-test('la guía compartida cubre funciones reales de SaborAI y fija límites de seguridad', () => {
+test('las instrucciones permanentes mantienen límites de seguridad y abstención sin insertar el corpus', () => {
   const guide = normalize(NYZA_PRODUCT_GUIDANCE);
-  for (const topic of [
-    'menu y precios', 'imagenes o pdf', 'revision humana', 'salones', 'mesas', 'comandas', 'kds',
-    'reservas', 'turnos', 'cajas', 'reportes z', 'roles', 'pin', 'recetas', 'inventario', 'hacienda'
-  ]) {
-    assert.ok(guide.includes(normalize(topic)), `Falta cobertura para: ${topic}`);
-  }
+  assert.match(guide, /evidencia generica recuperada para cada consulta/);
+  assert.match(guide, /si no se recupero una guia fiable/);
+  assert.match(guide, /no inventes pasos/);
+  assert.match(guide, /contexto de sesion.*datos temporales/);
   assert.match(guide, /no aprende automaticamente de las conversaciones/);
   assert.match(guide, /ni reentrena el modelo/);
   assert.match(guide, /no prometas pronosticos de demanda ni operacion completamente sin conexion/);
   assert.match(guide, /vista previa y requiere confirmacion explicita/);
   assert.match(guide, /por whatsapp solo puedes orientar/);
   assert.match(guide, /nunca pidas ni repitas contrasenas, pin, tokens/);
+  assert.doesNotMatch(NYZA_PRODUCT_GUIDANCE, /BASE GLOBAL CURADA|product\.menu-and-import/);
 });
 
-test('la composición conserva las instrucciones del canal y agrega la guía común', () => {
+test('la composición conserva las instrucciones del canal y agrega solo las instrucciones permanentes', () => {
   const combined = withNyzaProductGuidance('Instrucciones específicas del canal.');
   assert.equal(combined, `Instrucciones específicas del canal.\n\n${NYZA_PRODUCT_GUIDANCE}`);
 });

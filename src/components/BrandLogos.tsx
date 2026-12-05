@@ -15,10 +15,14 @@ export const BrandLogo: React.FC<LogoProps> = ({
   tone = 'default',
   srcOverride
 }) => {
-  const logoUrl = '/assets/logos/finales/Isotipo.png';
-  const fullLogoUrl = '/assets/logos/finales/Logotipocompleto.png';
-  const webLogoUrl = '/assets/logos/finales/Logotipoweb.png';
-  const monoLogoUrl = '/assets/logos/finales/Logotipoparafondosclaros.png';
+  const logoUrl = tone === 'light'
+    ? '/assets/brand/isotype-dark-bg.png'
+    : '/assets/brand/isotype-light-bg.png';
+  const fullLogoUrl = tone === 'light'
+    ? '/assets/brand/wordmark-dark-bg.png'
+    : tone === 'mono'
+      ? '/assets/brand/wordmark-mono.png'
+      : '/assets/brand/wordmark-color.png';
 
   const iconSizes = {
     sm: 'w-8 h-8',
@@ -47,7 +51,7 @@ export const BrandLogo: React.FC<LogoProps> = ({
       <div className={`relative inline-flex items-center justify-center ${iconSizes[size]} ${className}`}>
         <img 
           src={logoUrl}
-          alt="SaborAI Logo"
+          alt="Símbolo de SaborAI"
           className="w-full h-full object-contain drop-shadow-xs select-none transition-transform duration-200"
           loading="eager"
         />
@@ -61,7 +65,7 @@ export const BrandLogo: React.FC<LogoProps> = ({
       <div className={`inline-flex flex-col items-center select-none gap-2 ${className}`}>
         <img 
           src={logoUrl}
-          alt="SaborAI Logo"
+          alt="Símbolo de SaborAI"
           className={`${iconSizes[size]} object-contain drop-shadow-xs transition-transform duration-200`}
           loading="eager"
         />
@@ -88,7 +92,7 @@ export const BrandLogo: React.FC<LogoProps> = ({
 
     return (
       <img
-        src={srcOverride ?? (tone === 'mono' ? monoLogoUrl : tone === 'web' ? webLogoUrl : fullLogoUrl)}
+        src={srcOverride ?? fullLogoUrl}
         alt="SaborAI POS"
         className={`${fullLogoSizes[size]} h-auto max-w-full object-contain select-none ${className}`}
         loading="eager"
@@ -102,7 +106,7 @@ export const BrandLogo: React.FC<LogoProps> = ({
       <div className={`relative flex items-center justify-center ${iconSizes[size]} shrink-0`}>
         <img 
           src={logoUrl}
-          alt="SaborAI Logo"
+          alt="Símbolo de SaborAI"
           className="w-full h-full object-contain drop-shadow-xs transition-transform duration-200"
           loading="eager"
         />

@@ -4,6 +4,7 @@ import { authenticateRequest, handleOptions, setCorsHeaders } from '../_utils/se
 import { AIConfigurationError, OpenAIResponsesError, extractFunctionCalls, extractResponseText, getOpenAIConfig, requestOpenAIResponse } from '../_utils/openaiResponses.js';
 import { buildNyzaOpenAIRequest, mapNyzaFunctionCallToAction } from '../_utils/nyzaOpenAI.js';
 import { getNyzaIntent } from '../_utils/nyzaIntent.js';
+import { renderNyzaRetrievedProductKnowledge, retrieveNyzaGlobalProductKnowledge } from '../_utils/nyzaGlobalProductKnowledge.js';
 import { withNyzaProductGuidance } from '../_utils/nyzaProductGuidance.js';
 
 try {
@@ -213,9 +214,13 @@ Para consultas de ventas/reportes no recibes cifras numéricas; no inventes ni e
 Solo cuando el usuario solicite explícitamente ejecutar la creación de una mesa, cambiar de sección o abrir la caja (no solo pregunte cómo hacerlo), usa Function Calling con createTable, navigateTo u openCashRegister para proponer una acción, no para afirmar que fue realizada.
 Acciones POS que puedes proponer en JSON cuando corresponda: ADD_ITEM {product, quantity, modifiers:[{modifierName, choiceName}]}; ADD_TABLE {name, zone, seats}; ADD_ZONE {name}; ADD_TABLE_RANGE {zone, from, to, seats}; OPEN_REPORTS {range:"today"|"week"|"month"}; TOGGLE_DISH_AVAILABILITY {product, available}; OPEN_SHIFT; y tool_calls de diagnóstico.
 Para crear mesas, usa solo salones configurados. No inventes cifras de inventario, ventas, aprendizaje, métricas globales, IQ ni resultados de reparación.
-El usuario tiene ${authenticatedUserSummary}. Mesa seleccionada: ${tableSummary}.
-Salones configurados: ${zoneList.join(', ') || 'ninguno'}.
-${needsMenu ? `Menú relevante:\n${menuSummary || 'catálogo vacío'}` : 'No se envía el menú para esta consulta.'}`);
+`);
+  const sessionContext = [
+    `Estado de sesión: ${authenticatedUserSummary}.`,
+    `Mesa seleccionada: ${tableSummary}.`,
+    `Salones configurados: ${zoneList.join(', ') || 'ninguno'}.`,
+    needsMenu ? `Menú relevante de esta sesión: ${menuSummary || 'catálogo vacío'}.` : 'No se envía el menú para esta consulta.'
+  ].join('\n');
   if (!authenticatedUser) {
     return res.status(503).json({ error: 'Nyza requiere una sesión autenticada para usar el asistente de IA.' });
   }
@@ -233,7 +238,10 @@ ${needsMenu ? `Menú relevante:\n${menuSummary || 'catálogo vacío'}` : 'No se 
   try {
     const response = await requestOpenAIResponse(
       aiConfig,
-      buildNyzaOpenAIRequest(baseInstruction, messages, cleanUserText)
+      buildNyzaOpenAIRequest(baseInstruction, messages, cleanUserText, {
+        knowledgeContext: renderNyzaRetrievedProductKnowledge(retrieveNyzaGlobalProductKnowledge(cleanUserText)),
+        sessionContext
+      })
     );
 
     const rawText = extractResponseText(response);
