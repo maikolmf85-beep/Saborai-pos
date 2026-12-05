@@ -62,10 +62,10 @@ test('envía la clave solo como bearer y envía store:false mediante el fetch mo
   assert.equal(extractResponseText(response), 'Respuesta sintética');
 });
 
-test('envía el modelo y la forma de solicitud Nyza con el fetch mock, sin llamar al proveedor', async () => {
+test('serializa saludo assistant y mensaje user con tipos permitidos en el fetch mock, sin llamar al proveedor', async () => {
   const payload = buildNyzaOpenAIRequest('Instrucciones sintéticas', [
-    { sender: 'ai', text: 'Respuesta previa' },
-    { sender: 'user', text: 'Consulta previa' }
+    { sender: 'ai', text: '¡Pura vida! Soy Nyza.' },
+    { sender: 'user', text: 'Buenas' }
   ], 'Abrir caja');
   let captured;
   await requestOpenAIResponse(fakeConfig, payload, async (url, options) => {
@@ -79,8 +79,8 @@ test('envía el modelo y la forma de solicitud Nyza con el fetch mock, sin llama
   assert.equal(captured.payload.store, false);
   assert.equal(captured.payload.instructions, 'Instrucciones sintéticas');
   assert.deepEqual(captured.payload.input, [
-    { role: 'assistant', content: [{ type: 'input_text', text: 'Respuesta previa' }] },
-    { role: 'user', content: [{ type: 'input_text', text: 'Consulta previa' }] },
+    { role: 'assistant', content: [{ type: 'output_text', text: '¡Pura vida! Soy Nyza.' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'Buenas' }] },
     { role: 'user', content: [{ type: 'input_text', text: 'Abrir caja' }] }
   ]);
   assert.deepEqual(captured.payload.tools, NYZA_OPENAI_TOOLS);

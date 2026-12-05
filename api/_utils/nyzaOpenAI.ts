@@ -57,7 +57,7 @@ export function buildNyzaOpenAIRequest(
     input: [
       ...messages.map(message => ({
         role: message.sender === 'ai' ? 'assistant' : 'user',
-        content: [{ type: 'input_text', text: message.text.slice(0, 4000) }]
+        content: [{ type: message.sender === 'ai' ? 'output_text' : 'input_text', text: message.text.slice(0, 4000) }]
       })),
       { role: 'user', content: [{ type: 'input_text', text: userText }] }
     ],
