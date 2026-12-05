@@ -22,10 +22,9 @@ import {
   type EmployeeCreditTransaction
 } from '../services/employeeCreditService';
 import {
-  getDefaultEmployeeCreditPeriodValue,
-  getEmployeeCreditPeriodRange,
-  summarizeEmployeeConsumption,
-  type EmployeeConsumptionPeriod
+  getDefaultEmployeeCreditDateSelection,
+  getEmployeeCreditDateRange,
+  summarizeEmployeeConsumption
 } from '../services/employeeCreditPeriod';
 
 type ExecutiveOrderView = 'new-order' | 'ledger';
@@ -73,8 +72,7 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
   const [ledger, setLedger] = useState<EmployeeCreditLedger>(() => employeeCreditService.getLedger(tenantId));
   const [loading, setLoading] = useState(isOpen);
   const [refreshing, setRefreshing] = useState(false);
-  const [consumptionPeriod, setConsumptionPeriod] = useState<EmployeeConsumptionPeriod>('day');
-  const [periodValue, setPeriodValue] = useState(() => getDefaultEmployeeCreditPeriodValue('day'));
+  const [consumptionDates, setConsumptionDates] = useState(() => getDefaultEmployeeCreditDateSelection());
   const [periodTransactions, setPeriodTransactions] = useState<EmployeeCreditTransaction[]>([]);
   const [periodLoading, setPeriodLoading] = useState(false);
   const [periodLoaded, setPeriodLoaded] = useState(false);
@@ -89,13 +87,17 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
   const [paymentAttempt, setPaymentAttempt] = useState<{ employeeId: string; amount: number; key: string } | null>(null);
 
   const currencyFormatter = useMemo(() => new Intl.NumberFormat('es-CR', { style: 'currency', currency }), [currency]);
-  const periodRange = useMemo(() => {
+  const periodRangeResult = useMemo(() => {
     try {
-      return getEmployeeCreditPeriodRange(consumptionPeriod, periodValue);
-    } catch {
-      return null;
+      return { range: getEmployeeCreditDateRange(consumptionDates.startDate, consumptionDates.endDate), error: '' };
+    } catch (error) {
+      return {
+        range: null,
+        error: error instanceof Error ? error.message : 'Selecciona un rango de fechas válido.'
+      };
     }
-  }, [consumptionPeriod, periodValue]);
+  }, [consumptionDates.startDate, consumptionDates.endDate]);
+  const periodRange = periodRangeResult.range;
   const consumptionSummaries = useMemo(() => summarizeEmployeeConsumption(periodTransactions), [periodTransactions]);
   const summariesByEmployee = useMemo(
     () => new Map(consumptionSummaries.map(summary => [summary.employeeId, summary])),
@@ -172,7 +174,6 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
         setPeriodLoading(false);
         setPeriodLoaded(false);
         setPeriodTransactions([]);
-        setPeriodError('Selecciona un período válido para consultar el consumo.');
         return;
       }
       setPeriodLoading(true);
@@ -328,52 +329,48 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
             </div>
           ) : (
             <div className="space-y-4">
-              <section aria-label="Consultar consumo por período" className="rounded-2xl border border-stone-200 bg-stone-50 p-3.5 sm:p-4">
+              <section aria-label="Consultar consumo por rango de fechas" className="rounded-2xl border border-stone-200 bg-stone-50 p-3.5 sm:p-4">
                 <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <h3 className="text-xs font-black uppercase tracking-wide text-stone-700">Consultar consumo</h3>
-                    <p className="mt-1 text-[10px] text-stone-500">{periodRange?.label || 'Revisa el período seleccionado'}</p>
+                    <p className="mt-1 text-[10px] text-stone-500">{periodRange?.label || 'Selecciona las fechas del rango'}</p>
                   </div>
                   <button type="button" onClick={() => setPeriodRefreshNonce(value => value + 1)} disabled={periodLoading || !periodRange}
                     className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-stone-200 bg-white px-3 text-[10px] font-bold text-stone-700 transition hover:bg-stone-100 disabled:cursor-not-allowed disabled:opacity-50">
                     <RefreshCw className={`h-3.5 w-3.5 ${periodLoading ? 'animate-spin' : ''}`} />
-                    {periodLoading ? 'Consultando…' : 'Actualizar período'}
+                    {periodLoading ? 'Consultando…' : 'Actualizar rango'}
                   </button>
                 </div>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-                  <label className="text-[10px] font-bold text-stone-600">
-                    Período
-                    <select value={consumptionPeriod} onChange={event => {
-                      const nextPeriod = event.target.value as EmployeeConsumptionPeriod;
-                      setConsumptionPeriod(nextPeriod);
-                      setPeriodValue(getDefaultEmployeeCreditPeriodValue(nextPeriod));
-                      setPeriodLoaded(false);
-                      setPeriodTransactions([]);
-                    }} className="mt-1 min-h-10 w-full rounded-xl border border-stone-200 bg-white px-3 text-xs text-stone-900 outline-none focus:border-[#588157] focus:ring-4 focus:ring-[#588157]/10">
-                      <option value="day">Día</option>
-                      <option value="week">Semana</option>
-                      <option value="month">Mes</option>
-                      <option value="year">Año</option>
-                    </select>
-                  </label>
-                  <label className="text-[10px] font-bold text-stone-600" htmlFor="employee-credit-period-value">
-                    {consumptionPeriod === 'month' ? 'Mes' : consumptionPeriod === 'year' ? 'Año' : 'Fecha'}
-                    <input id="employee-credit-period-value"
-                      type={consumptionPeriod === 'month' ? 'month' : consumptionPeriod === 'year' ? 'number' : 'date'}
-                      min={consumptionPeriod === 'year' ? '1' : undefined}
-                      max={consumptionPeriod === 'year' ? '9998' : undefined}
-                      step={consumptionPeriod === 'year' ? '1' : undefined}
-                      value={periodValue}
+                  <label className="text-[10px] font-bold text-stone-600" htmlFor="employee-credit-start-date">
+                    Desde
+                    <input id="employee-credit-start-date" type="date" required max={consumptionDates.endDate || undefined}
+                      value={consumptionDates.startDate}
                       onChange={event => {
-                        setPeriodValue(event.target.value);
+                        setConsumptionDates(dates => ({ ...dates, startDate: event.target.value }));
                         setPeriodLoaded(false);
+                        setPeriodLoading(false);
                         setPeriodTransactions([]);
+                        setPeriodError('');
+                      }}
+                      className="mt-1 min-h-10 w-full rounded-xl border border-stone-200 bg-white px-3 text-xs text-stone-900 outline-none focus:border-[#588157] focus:ring-4 focus:ring-[#588157]/10" />
+                  </label>
+                  <label className="text-[10px] font-bold text-stone-600" htmlFor="employee-credit-end-date">
+                    Hasta
+                    <input id="employee-credit-end-date" type="date" required min={consumptionDates.startDate || undefined}
+                      value={consumptionDates.endDate}
+                      onChange={event => {
+                        setConsumptionDates(dates => ({ ...dates, endDate: event.target.value }));
+                        setPeriodLoaded(false);
+                        setPeriodLoading(false);
+                        setPeriodTransactions([]);
+                        setPeriodError('');
                       }}
                       className="mt-1 min-h-10 w-full rounded-xl border border-stone-200 bg-white px-3 text-xs text-stone-900 outline-none focus:border-[#588157] focus:ring-4 focus:ring-[#588157]/10" />
                   </label>
                 </div>
                 <p className="mt-2 text-[10px] leading-relaxed text-stone-500">El resumen suma cargos y resta anulaciones; los abonos solo reducen el saldo pendiente.</p>
-                {periodError && <p role="alert" className="mt-2 text-[11px] font-medium text-rose-700">{periodError}</p>}
+                {(periodRange ? periodError : periodRangeResult.error) && <p role="alert" className="mt-2 text-[11px] font-medium text-rose-700">{periodRange ? periodError : periodRangeResult.error}</p>}
               </section>
 
               {selectedLedgerEmployee ? (
@@ -393,7 +390,7 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
                           <p className="text-lg font-black tabular-nums text-amber-900">{currencyFormatter.format(Math.max(0, selectedBalance))}</p>
                         </div>
                         <div className="rounded-2xl bg-emerald-50 px-4 py-2 text-right">
-                          <p className="text-[10px] font-bold uppercase tracking-wide text-emerald-800">Consumo del período</p>
+                          <p className="text-[10px] font-bold uppercase tracking-wide text-emerald-800">Consumo del rango</p>
                           <p className="text-lg font-black tabular-nums text-emerald-900">{periodLoaded ? currencyFormatter.format(summariesByEmployee.get(selectedLedgerEmployee.id)?.netConsumption || 0) : '—'}</p>
                         </div>
                       </div>
@@ -419,7 +416,7 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
                   </section>
                   <section>
                     <div className="mb-2 flex items-center justify-between gap-2">
-                      <h4 className="text-xs font-black uppercase tracking-wide text-stone-600">Movimientos del período</h4>
+                      <h4 className="text-xs font-black uppercase tracking-wide text-stone-600">Movimientos del rango</h4>
                       {periodLoading && <span className="text-[10px] text-stone-400">Consultando historial completo…</span>}
                     </div>
                     {employeeTransactions.length > 0 ? (
@@ -442,7 +439,7 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
                           </div>
                         ))}
                       </div>
-                    ) : <p className="rounded-2xl border border-dashed border-stone-300 px-4 py-8 text-center text-xs text-stone-500">{periodLoaded ? 'No hay movimientos de esta persona en el período seleccionado.' : 'Consulta el período para ver sus movimientos.'}</p>}
+                    ) : <p className="rounded-2xl border border-dashed border-stone-300 px-4 py-8 text-center text-xs text-stone-500">{periodLoaded ? 'No hay movimientos de esta persona en las fechas seleccionadas.' : 'Selecciona las fechas para ver sus movimientos.'}</p>}
                   </section>
                 </>
                 ) : (
@@ -457,7 +454,7 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
                       <p className="mt-2 text-xl font-black tabular-nums text-stone-900 sm:text-2xl">{ledgerEmployees.length}</p>
                     </div>
                     <div className="col-span-2 rounded-2xl border border-[#a9b994]/40 bg-[#a9b994]/10 p-3.5 sm:col-span-1 sm:p-4">
-                      <div className="flex items-center gap-2 text-[#456746]"><CircleDollarSign className="h-4 w-4" /><span className="text-[10px] font-bold uppercase tracking-wide">Consumo del período</span></div>
+                      <div className="flex items-center gap-2 text-[#456746]"><CircleDollarSign className="h-4 w-4" /><span className="text-[10px] font-bold uppercase tracking-wide">Consumo del rango</span></div>
                       <p className="mt-2 text-xl font-black tabular-nums text-stone-900 sm:text-2xl">{periodLoaded ? currencyFormatter.format(totalPeriodConsumption) : '—'}</p>
                     </div>
                   </div>
@@ -485,7 +482,7 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
                             className="flex min-h-16 w-full items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white px-4 py-3 text-left transition hover:border-[#588157] hover:bg-[#a9b994]/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#588157]">
                             <span className="min-w-0">
                               <span className="block truncate text-sm font-bold text-stone-900">{employee.name}</span>
-                              <span className="mt-0.5 block text-[10px] text-stone-500">{summary?.chargeCount || 0} {summary?.chargeCount === 1 ? 'consumo' : 'consumos'} en el período</span>
+                              <span className="mt-0.5 block text-[10px] text-stone-500">{summary?.chargeCount || 0} {summary?.chargeCount === 1 ? 'consumo' : 'consumos'} en el rango</span>
                             </span>
                             <span className="flex shrink-0 items-center gap-2">
                               <span className="text-right">

@@ -1,8 +1,11 @@
 import type { EmployeeCreditTransaction } from './employeeCreditService.ts';
 
-export type EmployeeConsumptionPeriod = 'day' | 'week' | 'month' | 'year';
+export interface EmployeeCreditDateSelection {
+  startDate: string;
+  endDate: string;
+}
 
-export interface EmployeeCreditPeriodRange {
+export interface EmployeeCreditDateRange extends EmployeeCreditDateSelection {
   startAt: string;
   endAt: string;
   label: string;
@@ -25,10 +28,14 @@ function dateKey(date: Date): string {
   return date.toISOString().slice(0, 10);
 }
 
-function parseDateKey(value: string): Date {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('Selecciona una fecha válida.');
+function parseDateKey(value: string, field: 'Desde' | 'Hasta'): Date {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new Error(`Selecciona una fecha válida para «${field}».`);
+  }
   const parsed = new Date(`${value}T00:00:00.000Z`);
-  if (Number.isNaN(parsed.getTime()) || dateKey(parsed) !== value) throw new Error('Selecciona una fecha válida.');
+  if (Number.isNaN(parsed.getTime()) || dateKey(parsed) !== value) {
+    throw new Error(`Selecciona una fecha válida para «${field}».`);
+  }
   return parsed;
 }
 
@@ -60,63 +67,28 @@ function roundMoney(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-export function getDefaultEmployeeCreditPeriodValue(period: EmployeeConsumptionPeriod, now = new Date()): string {
+export function getDefaultEmployeeCreditDateSelection(now = new Date()): EmployeeCreditDateSelection {
   const { year, month, day } = costaRicaDateParts(now);
-  if (period === 'year') return year;
-  if (period === 'month') return `${year}-${month}`;
-  return `${year}-${month}-${day}`;
+  const today = `${year}-${month}-${day}`;
+  return { startDate: today, endDate: today };
 }
 
-export function getEmployeeCreditPeriodRange(
-  period: EmployeeConsumptionPeriod,
-  value: string
-): EmployeeCreditPeriodRange {
-  let startDate: string;
-  let endDate: string;
-  let label: string;
-
-  if (period === 'day' || period === 'week') {
-    const chosen = parseDateKey(value);
-    if (period === 'day') {
-      startDate = dateKey(chosen);
-      const nextDay = new Date(chosen);
-      nextDay.setUTCDate(nextDay.getUTCDate() + 1);
-      endDate = dateKey(nextDay);
-      label = formatDate(startDate);
-    } else {
-      const monday = new Date(chosen);
-      const daysSinceMonday = (monday.getUTCDay() + 6) % 7;
-      monday.setUTCDate(monday.getUTCDate() - daysSinceMonday);
-      const nextMonday = new Date(monday);
-      nextMonday.setUTCDate(nextMonday.getUTCDate() + 7);
-      const lastDay = new Date(nextMonday);
-      lastDay.setUTCDate(lastDay.getUTCDate() - 1);
-      startDate = dateKey(monday);
-      endDate = dateKey(nextMonday);
-      label = `Semana del ${formatDate(startDate)} al ${formatDate(dateKey(lastDay))}`;
-    }
-  } else if (period === 'month') {
-    const match = /^(\d{4})-(\d{2})$/.exec(value);
-    const month = match ? Number(match[2]) : 0;
-    if (!match || month < 1 || month > 12) throw new Error('Selecciona un mes válido.');
-    const year = Number(match[1]);
-    startDate = `${match[1]}-${match[2]}-01`;
-    const nextMonth = new Date(Date.UTC(year, month, 1));
-    endDate = dateKey(nextMonth);
-    label = new Intl.DateTimeFormat('es-CR', { timeZone: COSTA_RICA_TIME_ZONE, month: 'long', year: 'numeric' })
-      .format(new Date(`${startDate}T12:00:00.000Z`));
-  } else {
-    if (!/^\d{4}$/.test(value) || Number(value) < 1 || Number(value) > 9998) throw new Error('Selecciona un año válido.');
-    const year = Number(value);
-    startDate = `${value}-01-01`;
-    endDate = `${String(year + 1).padStart(4, '0')}-01-01`;
-    label = value;
+export function getEmployeeCreditDateRange(startDate: string, endDate: string): EmployeeCreditDateRange {
+  const parsedStart = parseDateKey(startDate, 'Desde');
+  const parsedEnd = parseDateKey(endDate, 'Hasta');
+  if (parsedStart.getTime() > parsedEnd.getTime()) {
+    throw new Error('La fecha «Desde» no puede ser posterior a «Hasta».');
   }
 
+  const endExclusive = new Date(parsedEnd);
+  endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+  const exclusiveEndDate = dateKey(endExclusive);
   return {
+    startDate,
+    endDate,
     startAt: toCostaRicaStart(startDate),
-    endAt: toCostaRicaStart(endDate),
-    label
+    endAt: toCostaRicaStart(exclusiveEndDate),
+    label: `Del ${formatDate(startDate)} al ${formatDate(endDate)}`
   };
 }
 
