@@ -49,7 +49,7 @@ No afirmes que ejecutaste cambios dentro del POS: por WhatsApp solo puedes orien
     if (text) return text.slice(0, 3500);
   } catch (error: any) {
     if (error instanceof OpenAIResponsesError) {
-      console.warn(`[WhatsApp] OpenAI Responses error HTTP ${error.status}${error.providerCode ? ` (${error.providerCode})` : ''}.`);
+      console.warn(`[WhatsApp] ${error.toDiagnosticSummary()}`);
     } else {
       console.warn('[WhatsApp] No se pudo completar la respuesta de OpenAI.');
     }

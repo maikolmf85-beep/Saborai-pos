@@ -16,16 +16,59 @@ export class AIConfigurationError extends Error {
   }
 }
 
+function safeDiagnosticText(value: unknown, maxLength: number, secretToRedact = ''): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  let safe = value
+    .replace(/\p{Cc}/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (secretToRedact) safe = safe.split(secretToRedact).join('[redacted]');
+  safe = safe
+    .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+    .replace(/\b(?:sk|rk|sess)-[A-Za-z0-9_-]{8,}\b/gi, '[redacted]');
+  return safe.slice(0, maxLength) || undefined;
+}
+
+export interface OpenAIProviderErrorDetails {
+  providerCode?: unknown;
+  providerType?: unknown;
+  providerParam?: unknown;
+  providerMessage?: unknown;
+  requestId?: unknown;
+}
+
 export class OpenAIResponsesError extends Error {
   readonly code = 'OPENAI_RESPONSES_ERROR';
   readonly status: number;
   readonly providerCode?: string;
+  readonly providerType?: string;
+  readonly providerParam?: string;
+  readonly providerMessage?: string;
+  readonly requestId?: string;
 
-  constructor(status: number, providerCode?: string) {
+  constructor(status: number, details: OpenAIProviderErrorDetails = {}, secretToRedact = '') {
     super(`OpenAI Responses API respondió con HTTP ${status}.`);
     this.name = 'OpenAIResponsesError';
     this.status = status;
-    this.providerCode = providerCode;
+    this.providerCode = safeDiagnosticText(details.providerCode, 80, secretToRedact);
+    this.providerType = safeDiagnosticText(details.providerType, 80, secretToRedact);
+    this.providerParam = safeDiagnosticText(details.providerParam, 80, secretToRedact);
+    this.providerMessage = safeDiagnosticText(details.providerMessage, 300, secretToRedact);
+    this.requestId = safeDiagnosticText(details.requestId, 120, secretToRedact);
+  }
+
+  toDiagnosticSummary(): string {
+    const fields: Array<[string, string | undefined]> = [
+      ['request_id', this.requestId],
+      ['type', this.providerType],
+      ['code', this.providerCode],
+      ['param', this.providerParam],
+      ['message', this.providerMessage]
+    ];
+    return `OpenAI Responses API error HTTP ${this.status}${fields
+      .filter((entry): entry is [string, string] => Boolean(entry[1]))
+      .map(([key, value]) => ` ${key}=${JSON.stringify(value)}`)
+      .join('')}`;
   }
 }
 
@@ -77,12 +120,21 @@ export async function requestOpenAIResponse(
   }
 
   if (!response.ok) {
-    let providerCode: string | undefined;
+    let providerError: Record<string, unknown> = {};
     try {
-      const body = await response.clone().json();
-      if (typeof body?.error?.code === 'string') providerCode = body.error.code.slice(0, 80);
+      const body = await response.json();
+      if (body && typeof body === 'object' && !Array.isArray(body)
+        && 'error' in body && body.error && typeof body.error === 'object' && !Array.isArray(body.error)) {
+        providerError = body.error as Record<string, unknown>;
+      }
     } catch {}
-    throw new OpenAIResponsesError(response.status, providerCode);
+    throw new OpenAIResponsesError(response.status, {
+      providerCode: providerError.code,
+      providerType: providerError.type,
+      providerParam: providerError.param,
+      providerMessage: providerError.message,
+      requestId: response.headers.get('x-request-id')
+    }, config.apiKey);
   }
 
   try {

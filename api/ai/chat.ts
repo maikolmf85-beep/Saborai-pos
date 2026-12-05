@@ -2,7 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import dotenv from 'dotenv';
 import { authenticateRequest, handleOptions, setCorsHeaders } from '../_utils/security.js';
 import { AIConfigurationError, OpenAIResponsesError, extractFunctionCalls, extractResponseText, getOpenAIConfig, requestOpenAIResponse } from '../_utils/openaiResponses.js';
-import { NYZA_OPENAI_TOOLS, mapNyzaFunctionCallToAction } from '../_utils/nyzaOpenAI.js';
+import { buildNyzaOpenAIRequest, mapNyzaFunctionCallToAction } from '../_utils/nyzaOpenAI.js';
 
 try {
   dotenv.config();
@@ -244,20 +244,10 @@ ${needsMenu ? `Menú relevante:\n${menuSummary || 'catálogo vacío'}` : 'No se 
   }
 
   try {
-    const response = await requestOpenAIResponse(aiConfig, {
-      instructions: baseInstruction,
-      input: [
-        ...messages.map(message => ({
-          role: message.sender === 'ai' ? 'assistant' : 'user',
-          content: [{ type: 'input_text', text: message.text.slice(0, 4000) }]
-        })),
-        { role: 'user', content: [{ type: 'input_text', text: cleanUserText }] }
-      ],
-      tools: NYZA_OPENAI_TOOLS,
-      tool_choice: 'auto',
-      parallel_tool_calls: false,
-      max_output_tokens: 700
-    });
+    const response = await requestOpenAIResponse(
+      aiConfig,
+      buildNyzaOpenAIRequest(baseInstruction, messages, cleanUserText)
+    );
 
     const rawText = extractResponseText(response);
     const functionAction = mapNyzaFunctionCallToAction(extractFunctionCalls(response)[0]);
@@ -286,7 +276,7 @@ ${needsMenu ? `Menú relevante:\n${menuSummary || 'catálogo vacío'}` : 'No se 
     return res.status(502).json({ error: 'OpenAI devolvió una respuesta vacía. Inténtalo de nuevo.' });
   } catch (error: any) {
     if (error instanceof OpenAIResponsesError) {
-      console.warn(`[API AI Chat] OpenAI Responses error HTTP ${error.status}${error.providerCode ? ` (${error.providerCode})` : ''}.`);
+      console.warn(`[API AI Chat] ${error.toDiagnosticSummary()}`);
       return res.status(error.status === 429 ? 503 : 502).json({
         error: error.status === 429
           ? 'OpenAI está temporalmente ocupado. Inténtalo de nuevo más tarde.'

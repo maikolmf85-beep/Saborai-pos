@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   AIConfigurationError,
   DEFAULT_OPENAI_MODEL,
+  OpenAIResponsesError,
   OPENAI_RESPONSES_URL,
   extractFunctionCalls,
   extractResponseText,
@@ -14,7 +15,7 @@ import {
   normalizeMenuOutput,
   normalizeMenuUpload
 } from '../api/_utils/menuOpenAI.ts';
-import { NYZA_OPENAI_TOOLS, mapNyzaFunctionCallToAction } from '../api/_utils/nyzaOpenAI.ts';
+import { buildNyzaOpenAIRequest, NYZA_OPENAI_TOOLS, mapNyzaFunctionCallToAction } from '../api/_utils/nyzaOpenAI.ts';
 
 const fakeConfig = { model: 'gpt-6-luna', apiKey: 'test-key-only' };
 
@@ -61,11 +62,61 @@ test('envía la clave solo como bearer y envía store:false mediante el fetch mo
   assert.equal(extractResponseText(response), 'Respuesta sintética');
 });
 
-test('no filtra el cuerpo de error de OpenAI ni errores de red al cliente', async () => {
+test('envía el modelo y la forma de solicitud Nyza con el fetch mock, sin llamar al proveedor', async () => {
+  const payload = buildNyzaOpenAIRequest('Instrucciones sintéticas', [
+    { sender: 'ai', text: 'Respuesta previa' },
+    { sender: 'user', text: 'Consulta previa' }
+  ], 'Abrir caja');
+  let captured;
+  await requestOpenAIResponse(fakeConfig, payload, async (url, options) => {
+    captured = { url, options, payload: JSON.parse(options.body) };
+    return fakeResponse({ id: 'resp_mock', output_text: 'Respuesta mock' });
+  });
+
+  assert.equal(captured.url, OPENAI_RESPONSES_URL);
+  assert.equal(captured.options.method, 'POST');
+  assert.equal(captured.payload.model, 'gpt-6-luna');
+  assert.equal(captured.payload.store, false);
+  assert.equal(captured.payload.instructions, 'Instrucciones sintéticas');
+  assert.deepEqual(captured.payload.input, [
+    { role: 'assistant', content: [{ type: 'input_text', text: 'Respuesta previa' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'Consulta previa' }] },
+    { role: 'user', content: [{ type: 'input_text', text: 'Abrir caja' }] }
+  ]);
+  assert.deepEqual(captured.payload.tools, NYZA_OPENAI_TOOLS);
+  assert.equal(captured.payload.tool_choice, 'auto');
+  assert.equal(captured.payload.parallel_tool_calls, false);
+  assert.equal(captured.payload.max_output_tokens, 700);
+});
+
+test('conserva diagnósticos de OpenAI acotados y saneados sin exponerlos en el mensaje genérico', async () => {
+  let caught;
   await assert.rejects(
-    requestOpenAIResponse(fakeConfig, {}, async () => fakeResponse({ error: { code: 'invalid_api_key', message: 'test-key-only leaked' } }, 401)),
-    error => error.status === 401 && !error.message.includes('test-key-only')
+    requestOpenAIResponse(fakeConfig, {}, async () => new Response(JSON.stringify({ error: {
+      type: 'invalid_request_error',
+      code: 'model_not_found',
+      param: 'model',
+      message: 'Model gpt-6-luna unavailable; Bearer test-key-only sk-supersecret123456789'
+    } }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json', 'x-request-id': 'req_mock_123' }
+    })),
+    error => {
+      caught = error;
+      return error instanceof OpenAIResponsesError && error.status === 400;
+    }
   );
+  assert.equal(caught.providerType, 'invalid_request_error');
+  assert.equal(caught.providerCode, 'model_not_found');
+  assert.equal(caught.providerParam, 'model');
+  assert.equal(caught.requestId, 'req_mock_123');
+  assert.match(caught.providerMessage, /gpt-6-luna unavailable/);
+  assert.doesNotMatch(caught.providerMessage, /test-key-only|supersecret123456789/);
+  assert.doesNotMatch(caught.message, /model_not_found|unavailable|test-key-only/);
+  assert.match(caught.toDiagnosticSummary(), /request_id="req_mock_123"/);
+  assert.match(caught.toDiagnosticSummary(), /code="model_not_found"/);
+  assert.doesNotMatch(caught.toDiagnosticSummary(), /test-key-only|supersecret123456789/);
+
   await assert.rejects(
     requestOpenAIResponse(fakeConfig, {}, async () => { throw new Error('test-key-only network detail'); }),
     error => !error.message.includes('test-key-only')

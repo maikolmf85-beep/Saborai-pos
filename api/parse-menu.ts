@@ -104,7 +104,7 @@ async function processMenuRequest(body: unknown, authorization?: string): Promis
     };
   } catch (error: any) {
     if (error instanceof OpenAIResponsesError) {
-      console.warn(`[API Parse Menu] OpenAI Responses error HTTP ${error.status}${error.providerCode ? ` (${error.providerCode})` : ''}.`);
+      console.warn(`[API Parse Menu] ${error.toDiagnosticSummary()}`);
       return {
         status: error.status === 429 ? 503 : 502,
         body: {

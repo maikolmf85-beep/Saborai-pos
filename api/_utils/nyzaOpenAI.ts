@@ -42,6 +42,32 @@ export const NYZA_OPENAI_TOOLS = [
   }
 ] as const;
 
+export interface NyzaChatMessage {
+  sender: 'ai' | 'user';
+  text: string;
+}
+
+export function buildNyzaOpenAIRequest(
+  instructions: string,
+  messages: readonly NyzaChatMessage[],
+  userText: string
+) {
+  return {
+    instructions,
+    input: [
+      ...messages.map(message => ({
+        role: message.sender === 'ai' ? 'assistant' : 'user',
+        content: [{ type: 'input_text', text: message.text.slice(0, 4000) }]
+      })),
+      { role: 'user', content: [{ type: 'input_text', text: userText }] }
+    ],
+    tools: NYZA_OPENAI_TOOLS,
+    tool_choice: 'auto',
+    parallel_tool_calls: false,
+    max_output_tokens: 700
+  };
+}
+
 export function mapNyzaFunctionCallToAction(call: unknown): Record<string, unknown> | null {
   if (!call || typeof call !== 'object' || Array.isArray(call)) return null;
   const typedCall = call as { name?: unknown; arguments?: unknown; args?: unknown };
