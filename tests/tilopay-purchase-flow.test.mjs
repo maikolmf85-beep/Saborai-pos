@@ -14,7 +14,7 @@ function fixture({ transaction, chargeError, tokenizeError, initialStatus = 'CRE
   const referenceHash = hashHandoffReference(reference);
   const intent = {
     planId: 'pro',
-    amount: '45000.00',
+    amount: '39900.00',
     currency: 'CRC',
     orderNumber: 'SA00000000000000000000000000000001',
     expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
@@ -88,7 +88,7 @@ function fixture({ transaction, chargeError, tokenizeError, initialStatus = 'CRE
   return { reference, referenceHash, intent, store, gateway, calls };
 }
 
-const approvedTransaction = (amount = '45000.00', currency = 'CRC') => ({
+const approvedTransaction = (amount = '39900.00', currency = 'CRC') => ({
   amount,
   currency,
   code: '1',
@@ -166,10 +166,10 @@ test('el plan, email, precio y moneda vienen de la intención y no del payload m
   const result = await subscribeToPurchaseIntent(f.reference, TEST_TOKEN, f.store, f.gateway);
   assert.equal(result.success, true);
   assert.equal(result.planId, 'pro');
-  assert.equal(result.amount, 45000);
+  assert.equal(result.amount, 39900);
   assert.equal(result.currency, 'CRC');
   assert.deepEqual(f.calls.charge[0], {
-    amount: '45000.00',
+    amount: '39900.00',
     currency: 'CRC',
     orderNumber: f.intent.orderNumber,
     email: 'stored-customer@example.test',

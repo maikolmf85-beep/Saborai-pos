@@ -160,7 +160,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         name: restaurantName,
         phone,
         restaurantName,
-        // Precio/moneda/plan no se aceptan del navegador; el alta actual es Pro CRC.
+        // Precio/moneda/plan no se aceptan del navegador; el alta usa el plan único CRC.
         plan: 'pro'
       });
       return res.status(200).json({ reference });

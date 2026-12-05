@@ -87,7 +87,7 @@ export const LegalPage: React.FC<LegalPageProps> = ({ document }) => {
               <p>Estas Condiciones de Servicio regulan el acceso y uso de Saborai POS. Al crear una cuenta, iniciar una prueba o utilizar la plataforma, el usuario acepta estas condiciones en representación propia o del restaurante que administra.</p>
             </Section>
             <Section title="2. El servicio">
-              <p>Saborai proporciona herramientas de punto de venta para restaurantes, incluyendo gestión de mesas, comandas, menú, inventario, turnos, reportes, facturación e integraciones de soporte. Las funciones disponibles dependen del plan contratado y de la configuración del restaurante.</p>
+              <p>Saborai ofrece un plan único para restaurantes con gestión de menú y precios, salones y mesas, comandas, KDS, reservas, caja, personal, recetas y existencias básicas, informes básicos de ventas, Hacienda tras configurar las credenciales del restaurante e importación de cartas desde imagen o PDF con ayuda de IA. Las funciones fiscales dependen de la configuración del restaurante; algunas acciones asistidas requieren confirmación.</p>
               <p>El servicio puede incluir funciones de inteligencia artificial, como Nyza. Estas funciones generan sugerencias y orientación; no sustituyen la revisión del administrador, del contador, del responsable fiscal ni del personal del restaurante.</p>
             </Section>
             <Section title="3. Cuenta y responsabilidades del usuario">
@@ -99,8 +99,8 @@ export const LegalPage: React.FC<LegalPageProps> = ({ document }) => {
               <p>Saborai implementa medidas técnicas para separar la información entre restaurantes, pero el administrador debe revisar periódicamente usuarios, permisos, salones, mesas, turnos y operaciones.</p>
             </Section>
             <Section title="5. Suscripciones, prueba y pagos">
-              <p>Las pruebas, planes, precios, límites y fechas de renovación se muestran en la pantalla de contratación o en la comunicación comercial correspondiente. Una prueba puede terminar o limitarse según las condiciones informadas al activarla.</p>
-              <p>Los pagos se procesan mediante el proveedor de pagos habilitado. Saborai no solicita ni almacena números completos de tarjeta en sus canales de soporte.</p>
+              <p>El plan único cuesta ₡39.900 al mes por restaurante/perfil y la prueba dura 14 días por cada perfil de restaurante. Las sucursales operativas dentro de un mismo perfil no multiplican el cobro. La prueba comienza al completar el registro; el alta actual no solicita tarjeta ni procesa un pago.</p>
+              <p>El alta directa no solicita tarjeta ni procesa un pago inmediato. No se debe asumir una renovación automática al terminar la prueba hasta que se confirmen el mecanismo de cobro y sus condiciones. Saborai no solicita ni almacena números completos de tarjeta en sus canales de soporte.</p>
             </Section>
             <Section title="6. IA, facturación y responsabilidad operativa">
               <p>Las respuestas de Nyza pueden contener errores, estar incompletas o requerir verificación. El usuario debe confirmar antes de ejecutar cambios en el menú, inventario, comanda, caja o configuración fiscal.</p>

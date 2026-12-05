@@ -6,7 +6,7 @@ import { Resend } from 'resend';
 import { supabaseAdmin as supabase, supabaseAuth } from './_utils/supabase.js';
 import { allowedOriginForRedirect, checkRateLimit, getJwtSecret, handleOptions, requireAuth, requireRole, setCorsHeaders } from './_utils/security.js';
 import { buildEmployeeTokenClaims, isEmployeeRole, normalizeEmployeeRoster } from './_utils/employeeSession.js';
-import { processTilopaySubscription } from './_utils/tilopayClient.js';
+import { canonicalSignupPlan, TILOPAY_SIGNUP_PLAN } from './_utils/tilopayPlans.js';
 import { consumeTilopaySignupHandoff, getTilopaySignupHandoff } from './_utils/tilopaySignupHandoff.js';
 import { consumePasswordResetToken, createPasswordResetToken } from './_utils/passwordReset.js';
 
@@ -421,13 +421,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const isHandoffRegistration = rawAction === 'complete-tilopay-signup';
       let registrationPayload = req.body || {};
       let handoffReference: unknown;
-      let paymentToken = '';
 
       if (isHandoffRegistration) {
         handoffReference = registrationPayload.reference;
-        paymentToken = typeof registrationPayload.token === 'string'
-          ? registrationPayload.token
-          : '';
         const handoff = await getTilopaySignupHandoff(handoffReference);
         if (!handoff) {
           return res.status(400).json({ error: 'El enlace de registro no es válido o ya expiró.' });
@@ -435,7 +431,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         registrationPayload = handoff;
       }
 
-      const { email, password, name, phone, restaurantName, plan } = registrationPayload;
+      const { email, password, name, phone, restaurantName } = registrationPayload;
+      const plan = canonicalSignupPlan(registrationPayload.plan);
       if (!email || !password || !name || !restaurantName) {
         return res.status(400).json({ error: 'Faltan campos obligatorios' });
       }
@@ -485,7 +482,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           name: restaurantName,
           email: email.toLowerCase(),
           phone,
-          plan: plan || 'pro',
+          plan,
+          monthly_fee: TILOPAY_SIGNUP_PLAN.amount,
         })
         .select()
         .single();
@@ -516,21 +514,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(500).json({ error: 'Error al crear suscripción' });
       }
 
-      // Nunca cobrar hasta que el usuario, tenant y suscripción existan.
-      // Así un correo duplicado o un fallo de persistencia no crea un cargo huérfano.
+      // Una prueba de 14 días no debe cobrar al completar el alta. El alta queda
+      // vinculada a una suscripción TRIAL; la futura renovación requiere un flujo
+      // de cobro diferido y un método de pago persistido por TiloPay.
       if (isHandoffRegistration) {
-        if (paymentToken) {
-          try {
-            await processTilopaySubscription({
-              reference: handoffReference,
-              token: paymentToken
-            });
-          } catch {
-            // Se conserva el comportamiento anterior de alta TRIAL incluso si el pago falla.
-            console.warn('[Tilopay] No se pudo procesar la suscripción durante el retorno.');
-          }
-        }
-
         const consumedHandoff = await consumeTilopaySignupHandoff(handoffReference);
         if (!consumedHandoff) {
           return res.status(400).json({ error: 'El enlace de registro no es válido o ya expiró.' });

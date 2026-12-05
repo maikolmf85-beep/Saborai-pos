@@ -142,7 +142,7 @@ export const NotionModal: React.FC<NotionModalProps> = ({
       plan: 'pro',
       status: 'ACTIVE',
       currency: 'CRC',
-      monthlyFee: 45000
+      monthlyFee: 39900
     };
 
     const rec = await notionService.recordUserRegistration(testUser, testTenant);

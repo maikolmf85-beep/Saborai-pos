@@ -1,7 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { AIConfigurationError, OpenAIResponsesError, extractResponseText, getOpenAIConfig, requestOpenAIResponse } from '../_utils/openaiResponses.js';
+import { isValidWhatsAppMetaSignature } from '../_utils/whatsappWebhookSecurity.js';
 
 try {
   dotenv.config();
@@ -23,37 +23,38 @@ function getTextMessage(body: any): { from: string; text: string; messageId: str
 }
 
 async function generateSupportReply(userText: string): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  let aiConfig: ReturnType<typeof getOpenAIConfig>;
+  try {
+    aiConfig = getOpenAIConfig();
+  } catch (error) {
+    if (error instanceof AIConfigurationError) {
+      console.warn('[WhatsApp] OpenAI no está configurado en el servidor.');
+    }
     return 'En este momento el soporte inteligente no está configurado. Por favor, deja tu mensaje y un integrante de Saborai te ayudará pronto.';
   }
 
-  const ai = new GoogleGenAI({ apiKey });
-  const prompt = `Eres Nyza, asistente oficial de soporte de Saborai POS para restaurantes en Costa Rica.
+  const instructions = `Eres Nyza, asistente oficial de soporte de Saborai POS para restaurantes en Costa Rica.
 Responde en español claro, amable y breve. Ayuda con configuración del POS, salones, mesas, turnos, comandas, menú, inventario, facturación electrónica y uso general del sistema.
 No inventes accesos, precios, estados de cuenta ni soluciones que requieran entrar al restaurante. Nunca pidas contraseñas, tokens, claves de Hacienda ni datos de tarjetas.
 Si el caso requiere revisión humana, dilo claramente y solicita una descripción del problema sin información sensible.
-No afirmes que ejecutaste cambios dentro del POS: por WhatsApp solo puedes orientar.
+No afirmes que ejecutaste cambios dentro del POS: por WhatsApp solo puedes orientar.`;
 
-Pregunta del usuario:
-${userText}`;
-
-  const models = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
-  let lastError: unknown;
-  for (const model of models) {
-    try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: [{ role: 'user', parts: [{ text: prompt }] }]
-      });
-      const text = response.text?.trim();
-      if (text) return text.slice(0, 3500);
-    } catch (error) {
-      lastError = error;
+  try {
+    const response = await requestOpenAIResponse(aiConfig, {
+      instructions,
+      input: [{ role: 'user', content: [{ type: 'input_text', text: userText.slice(0, 4000) }] }],
+      max_output_tokens: 500
+    });
+    const text = extractResponseText(response);
+    if (text) return text.slice(0, 3500);
+  } catch (error: any) {
+    if (error instanceof OpenAIResponsesError) {
+      console.warn(`[WhatsApp] OpenAI Responses error HTTP ${error.status}${error.providerCode ? ` (${error.providerCode})` : ''}.`);
+    } else {
+      console.warn('[WhatsApp] No se pudo completar la respuesta de OpenAI.');
     }
   }
 
-  console.error('[WhatsApp] Gemini no pudo responder:', lastError);
   return 'Recibí tu mensaje, pero Nyza está temporalmente ocupada. Intenta nuevamente en unos minutos o deja el detalle del problema para que soporte humano lo revise.';
 }
 
@@ -86,17 +87,9 @@ async function sendWhatsAppText(to: string, text: string): Promise<void> {
 }
 
 function hasValidMetaSignature(req: VercelRequest): boolean {
-  const appSecret = process.env.META_APP_SECRET?.trim();
-  if (!appSecret) return true;
-
   const signature = String(req.headers['x-hub-signature-256'] || '');
   const rawBody = (req as VercelRequest & { rawBody?: Buffer }).rawBody;
-  if (!signature || !rawBody) return false;
-
-  const expected = `sha256=${createHmac('sha256', appSecret).update(rawBody).digest('hex')}`;
-  const providedBuffer = Buffer.from(signature);
-  const expectedBuffer = Buffer.from(expected);
-  return providedBuffer.length === expectedBuffer.length && timingSafeEqual(providedBuffer, expectedBuffer);
+  return isValidWhatsAppMetaSignature(process.env.META_APP_SECRET, signature, rawBody);
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -112,6 +105,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Método no permitido.' });
+  }
+
+  if (!process.env.META_APP_SECRET?.trim()) {
+    return res.status(503).json({ error: 'El webhook de WhatsApp no está configurado para validar firmas de Meta.' });
   }
 
   if (!hasValidMetaSignature(req)) {

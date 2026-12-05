@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { 
   ShieldAlert, 
-  TrendingUp, 
   Users, 
   CreditCard, 
   Building2, 
@@ -22,7 +21,6 @@ import {
   Zap,
   Check,
   X,
-  Smartphone,
   Plus,
   Trash2
 } from 'lucide-react';
@@ -133,7 +131,7 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
     plan: 'pro',
     status: 'ACTIVE',
     currency: 'CRC',
-    monthlyFee: 45000,
+    monthlyFee: 39900,
     taxRegime: 'TRADITIONAL'
   });
 
@@ -173,7 +171,7 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
   };
 
   const handleChangePlan = (tenantId: string, newPlan: SubscriptionPlan) => {
-    const fee = newPlan === 'express' ? 22000 : newPlan === 'pro' ? 45000 : 85000;
+    const fee = 39900;
     const updated = tenantsList.map(t => {
       if (t.id === tenantId) {
         return { ...t, plan: newPlan, monthlyFee: fee };
@@ -221,7 +219,7 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
     const matchesSearch = t.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
                           t.cedulaJuridica.includes(searchTerm) ||
                           t.location.toLowerCase().includes(searchTerm.toLowerCase());
-    const matchesPlan = filterPlan === 'ALL' || t.plan === filterPlan;
+    const matchesPlan = filterPlan === 'ALL' || (filterPlan === 'LEGACY' ? t.plan !== 'pro' : t.plan === filterPlan);
     const matchesStatus = filterStatus === 'ALL' || t.status === filterStatus;
     return matchesSearch && matchesPlan && matchesStatus;
   });
@@ -300,7 +298,7 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
                   plan: 'pro',
                   status: 'ACTIVE',
                   currency: 'CRC',
-                  monthlyFee: 45000,
+                  monthlyFee: 39900,
                   taxRegime: 'TRADITIONAL'
                 });
                 setIsNewTenantModalOpen(true);
@@ -349,7 +347,7 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
             <div className="absolute -right-6 -top-6 w-24 h-24 bg-emerald-500/10 rounded-full blur-2xl group-hover:bg-emerald-500/20 transition-all duration-500"></div>
             <div className="relative z-10">
               <div className="flex items-center justify-between text-[11px] text-stone-400 font-bold uppercase tracking-wider mb-3">
-                <span>Ingresos Recurrentes (MRR)</span>
+                <span>Cuotas mensuales registradas</span>
                 <div className="p-2 bg-stone-800 rounded-xl group-hover:bg-emerald-500/10 transition-colors">
                   <CreditCard className="w-4 h-4 text-emerald-400" />
                 </div>
@@ -358,12 +356,8 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
                 ₡{totalMRR.toLocaleString()}
               </div>
             </div>
-            <div className="relative z-10 mt-6 pt-4 border-t border-stone-800 flex items-center justify-between text-xs">
-              <span className="text-emerald-400 font-bold flex items-center gap-1 bg-emerald-400/10 px-2 py-1 rounded-lg">
-                <TrendingUp className="w-3.5 h-3.5" />
-                <span>+₡{(totalMRR * 0.15).toFixed(0)}</span>
-              </span>
-              <span className="text-stone-500 font-medium">Crecimiento Mensual</span>
+            <div className="relative z-10 mt-6 pt-4 border-t border-stone-800 text-xs text-stone-500">
+              Suma de tarifas guardadas; no confirma pagos recibidos ni renovación automática.
             </div>
           </div>
 
@@ -454,9 +448,8 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
             style={{ backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%2378716c'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M19 9l-7 7-7-7'%3E%3C/path%3E%3C/svg%3E")`, backgroundRepeat: 'no-repeat', backgroundPosition: 'right 0.75rem center', backgroundSize: '1em' }}
           >
             <option value="ALL">Todos los Planes</option>
-            <option value="express">Plan Express (₡22k)</option>
-            <option value="pro">Plan Pro (₡45k)</option>
-            <option value="multibranch">Multisucursal (₡85k+)</option>
+            <option value="pro">Plan único (₡39.900/mes)</option>
+            <option value="LEGACY">Planes anteriores</option>
           </select>
 
           <select
@@ -482,7 +475,7 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
               <span className="px-2.5 py-1 bg-stone-800 text-stone-300 rounded-lg text-xs">{filteredTenants.length}</span>
             </h3>
             <p className="text-xs text-stone-500 font-medium mt-1">
-              Control de acceso, facturación recurrente y asignación de planes.
+              Control de acceso y tarifas registradas. El alta directa no activa renovaciones; las rutas TiloPay heredadas requieren verificación independiente.
             </p>
           </div>
         </div>
@@ -494,7 +487,7 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
                 <th className="pb-4 font-black">Restaurante / Razón Social</th>
                 <th className="pb-4 font-black">Ubicación</th>
                 <th className="pb-4 font-black">Plan SaborAI</th>
-                <th className="pb-4 font-black">Cuota Mensual</th>
+                <th className="pb-4 font-black">Cuota Registrada</th>
                 <th className="pb-4 font-black">Estado Suscripción</th>
                 <th className="pb-4 font-black text-right">Acciones</th>
               </tr>
@@ -538,7 +531,7 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
                         ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
                         : 'bg-stone-800/50 text-stone-300 border-stone-700'
                     }`}>
-                      {tenant.plan === 'express' ? 'Express (1 Term)' : tenant.plan === 'pro' ? 'Pro (Mesas & KDS)' : 'Multisucursal'}
+                      {tenant.plan === 'pro' ? 'Plan único' : tenant.plan === 'express' ? 'Anterior: Express' : 'Anterior: Multisucursal'}
                     </span>
                   </td>
 
@@ -646,13 +639,11 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
             {/* Plan Selector */}
             <div className="space-y-3 relative z-10">
               <label className="block text-xs font-black text-stone-400 uppercase tracking-widest">
-                Nivel de Plan SaborAI
+                Plan comercial
               </label>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 gap-3">
                 {[
-                  { id: 'express', label: 'Express', price: '₡22,000' },
-                  { id: 'pro', label: 'Pro', price: '₡45,000' },
-                  { id: 'multibranch', label: 'Multi', price: '₡85,000+' }
+                  { id: 'pro', label: 'Plan único por restaurante', price: '₡39.900 / mes' }
                 ].map((p) => (
                   <button
                     key={p.id}
@@ -716,34 +707,9 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
               </div>
             </div>
 
-            {/* Quick Actions for SuperAdmin */}
-            <div className="p-5 bg-stone-950 rounded-2xl border border-stone-800/80 space-y-3 relative z-10">
-              <span className="text-xs font-black text-stone-500 uppercase tracking-widest block">Acciones Rápidas</span>
-              <div className="flex flex-col sm:flex-row gap-3">
-                <button
-                  type="button"
-                  onClick={() => {
-                    alert(`Enlace de cobro Tilopay generado para ${selectedTenantForEdit.name}: https://checkout.tilopay.me/pay/saborai_${selectedTenantForEdit.id}`);
-                  }}
-                  className="flex-1 py-2.5 bg-stone-900 hover:bg-stone-800 border border-stone-800 hover:border-emerald-500/30 rounded-xl font-bold text-stone-300 hover:text-emerald-400 transition-all flex justify-center items-center gap-2"
-                >
-                  <CreditCard className="w-4 h-4" />
-                  <span>Cobro Tilopay</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleUpdateTenantStatus(selectedTenantForEdit.id, 'ACTIVE');
-                    alert(`Pago SINPE Móvil registrado. La cuenta de ${selectedTenantForEdit.name} está activa.`);
-                  }}
-                  className="flex-1 py-2.5 bg-stone-900 hover:bg-stone-800 border border-stone-800 hover:border-purple-500/30 rounded-xl font-bold text-stone-300 hover:text-purple-400 transition-all flex justify-center items-center gap-2"
-                >
-                  <Smartphone className="w-4 h-4" />
-                  <span>Registrar SINPE</span>
-                </button>
-              </div>
-            </div>
+            <p className="p-4 bg-amber-950/30 border border-amber-900/50 rounded-xl text-xs leading-relaxed text-amber-200/80 relative z-10">
+              El alta directa no inicia un cobro. Las rutas heredadas de TiloPay siguen presentes; su disponibilidad y las condiciones de renovación después de la prueba no se verificaron aquí. Este panel no inicia cobros.
+            </p>
 
             <div className="pt-4 flex justify-end relative z-10 border-t border-stone-800/50">
               <button
@@ -789,8 +755,8 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
                 e.preventDefault();
                 if (!newTenantData.name?.trim()) return;
 
-                const plan = newTenantData.plan || 'pro';
-                const fee = plan === 'express' ? 22000 : plan === 'pro' ? 45000 : 85000;
+                const plan: SubscriptionPlan = 'pro';
+                const fee = 39900;
                 const newTenant: TenantInfo = {
                   id: `tenant_${Date.now()}`,
                   name: newTenantData.name.trim(),
@@ -895,9 +861,7 @@ export const SuperAdminBackoffice: React.FC<SuperAdminBackofficeProps> = ({
                     onChange={(e) => setNewTenantData(prev => ({ ...prev, plan: e.target.value as SubscriptionPlan }))}
                     className="w-full bg-stone-950 border border-stone-800 rounded-xl px-4 py-3 text-white text-sm focus:outline-none focus:border-emerald-500 font-bold"
                   >
-                    <option value="express">Express (₡22,000/mes • 1 terminal)</option>
-                    <option value="pro">Pro (₡45,000/mes • Mesas, KDS, IA)</option>
-                    <option value="multibranch">Multisucursal (₡85,000/mes • Cadenas)</option>
+                    <option value="pro">Plan único (₡39.900/mes por restaurante; sucursales incluidas en el perfil)</option>
                   </select>
                 </div>
                 <div>

@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { BrandLogo } from './BrandLogos';
 import {
-  Sparkles, CreditCard, ShieldCheck, CheckCircle2,
+  Sparkles, CheckCircle2,
   ArrowRight, Eye, LogIn, EyeOff, Lock, Mail
 } from 'lucide-react';
 import { tilopayService } from '../services/tilopayService';
@@ -23,7 +23,6 @@ type GateView =
   | 'WELCOME'
   | 'DEMO_FORM'
   | 'TRIAL_STEP1'
-  | 'TRIAL_STEP2'
   | 'TRIAL_SUCCESS'
   | 'LOGIN_FORM'
   | 'FORGOT_PASSWORD';
@@ -83,7 +82,7 @@ function buildDemoSession(email: string, restaurantName = 'Mi Restaurante Demo')
     plan: 'pro',
     status: 'ACTIVE',
     currency: 'CRC',
-    monthlyFee: 45000,
+    monthlyFee: 39900,
   };
   return { user, tenant };
 }
@@ -174,7 +173,7 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
           plan: regData.tenant.plan,
           status: regData.tenant.status,
           currency: regData.tenant.currency,
-          monthlyFee: regData.tenant.monthly_fee || 45000,
+          monthlyFee: regData.tenant.monthly_fee || 39900,
           onboardingCompleted: regData.tenant.onboarding_completed ?? false
         };
 
@@ -222,7 +221,7 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
   };
 
   /* Trial Step 1 */
-  const handleTrialStep1 = (e: React.FormEvent) => {
+  const handleTrialStep1 = async (e: React.FormEvent) => {
     e.preventDefault();
     if (trialEmail !== trialEmailConfirm) {
       setError('Los correos electrónicos no coinciden.');
@@ -233,27 +232,70 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
       return;
     }
     resetError();
-    setView('TRIAL_STEP2');
-  };
-
-  /* Trial Step 2 – Redirect to TiloPay */
-  const handleTrialContinue = async (e: React.FormEvent) => {
-    e.preventDefault();
     setIsProcessing(true);
-    resetError();
     try {
-      const reference = await tilopayService.createSignupHandoff({
-        email: trialEmail,
-        password: trialPassword,
-        restaurantName,
-        phone: trialPhone
+      const response = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: trialEmail,
+          password: trialPassword,
+          name: restaurantName,
+          phone: trialPhone,
+          restaurantName,
+          plan: 'pro'
+        })
       });
-      const url = await tilopayService.getPaymentUrl({ reference });
+      const regData = await response.json();
+      if (!response.ok) throw new Error(regData.error || 'No se pudo crear la cuenta de prueba.');
 
-      // Redirigir a TiloPay
-      window.location.href = url;
+      localStorage.setItem('saborai_token', regData.token);
+      if (supabaseClient && regData.supabaseSession?.access_token && regData.supabaseSession?.refresh_token) {
+        try {
+          await supabaseClient.auth.setSession({
+            access_token: regData.supabaseSession.access_token,
+            refresh_token: regData.supabaseSession.refresh_token
+          });
+        } catch (sessionError) {
+          console.warn('[Auth Bridge] No se pudo guardar sesión Supabase en el navegador:', sessionError);
+        }
+      }
+
+      const user: UserProfile = {
+        id: regData.user.id,
+        name: regData.user.name,
+        email: regData.user.email,
+        phone: regData.user.phone,
+        restaurantName: regData.user.restaurant_name,
+        role: regData.user.role,
+        active: regData.user.active
+      };
+      const tenant: TenantInfo = {
+        id: regData.tenant.id,
+        name: regData.tenant.name,
+        cedulaJuridica: regData.tenant.cedula_juridica || '',
+        email: regData.tenant.email,
+        phone: regData.tenant.phone,
+        location: regData.tenant.location || 'Costa Rica',
+        plan: 'pro',
+        status: regData.tenant.status,
+        currency: regData.tenant.currency || 'CRC',
+        monthlyFee: regData.tenant.monthly_fee || 39900,
+        onboardingCompleted: regData.tenant.onboarding_completed ?? false
+      };
+      const sub: SaboraiSubscription = {
+        mode: 'TRIAL',
+        email: user.email,
+        restaurantName: tenant.name,
+        plan: 'pro',
+        trialEndsAt: regData.subscription?.trial_ends_at,
+        activatedAt: regData.subscription?.activated_at || new Date().toISOString()
+      };
+      notionService.recordUserRegistration(user, tenant).catch(() => {});
+      setView('TRIAL_SUCCESS');
+      setTimeout(() => onSubscriptionActivated(sub, user, tenant), 1200);
     } catch (err: any) {
-      setError(err.message || 'Error de conexión con el servicio de pagos.');
+      setError(err.message || 'Error de conexión con el servidor.');
       setIsProcessing(false);
     }
   };
@@ -306,7 +348,7 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
         plan: data.tenant.plan,
         status: data.tenant.status,
         currency: data.tenant.currency,
-        monthlyFee: data.tenant.monthly_fee || 45000,
+        monthlyFee: data.tenant.monthly_fee || 39900,
         onboardingCompleted: data.tenant.onboarding_completed ?? false
       };
 
@@ -390,8 +432,8 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
           Bienvenido a<br className="hidden sm:block" />{' '}
           <span className="text-transparent bg-clip-text bg-gradient-to-r from-[#a9b994] to-[#d4e0c9]">Saborai POS</span>
         </h1>
-        <p className="text-stone-400 text-center max-w-md mb-14 text-base leading-relaxed">
-          El punto de venta gastronómico más avanzado de Costa Rica. ¿Cómo quieres comenzar?
+          <p className="text-stone-400 text-center max-w-md mb-14 text-base leading-relaxed">
+          El punto de venta gastronómico de Costa Rica. ¿Cómo quieres comenzar?
         </p>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5 max-w-4xl w-full">
@@ -422,7 +464,7 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
             </div>
             <h3 className="text-base font-bold text-white mb-2">Prueba Gratis 14 Días</h3>
             <p className="text-stone-300 text-sm leading-relaxed flex-1 mb-6">
-              Acceso completo. Requiere tarjeta, pero <strong className="text-white">no se te cobra hoy</strong>. Cancela cuando quieras.
+              Prueba de 14 días por restaurante. Luego, el plan único cuesta ₡39.900 al mes por restaurante. El alta directa no solicita tarjeta ni cobra al crear la cuenta; no se debe asumir una renovación automática al terminar la prueba.
             </p>
             <button
               onClick={() => { resetError(); setView('TRIAL_STEP1'); }}
@@ -452,7 +494,7 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
         </div>
 
         <p className="mt-10 text-stone-600 text-xs text-center">
-          Pagos seguros con Tilopay · Facturación Hacienda CR v4.4 · Soporte en Costa Rica
+          ₡39.900 al mes por restaurante · Facturación Hacienda CR v4.4 · Soporte en Costa Rica
         </p>
       </div>
     );
@@ -518,8 +560,8 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
             <Sparkles className="w-5 h-5 text-[#a9b994]" />
           </div>
           <div>
-            <h2 className="text-xl font-black text-white">Paso 1: Tus Datos</h2>
-            <p className="text-xs text-stone-500">Prueba de 14 días · Sin cargo hoy</p>
+            <h2 className="text-xl font-black text-white">Crear cuenta</h2>
+            <p className="text-xs text-stone-500">Prueba de 14 días · ₡39.900 al mes por restaurante después</p>
           </div>
         </div>
 
@@ -559,56 +601,8 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
               </button>
             </div>
           </div>
-          <button type="submit" className="w-full py-4 bg-[#a9b994] text-stone-900 rounded-xl font-bold text-sm hover:bg-[#bccaad] active:scale-[0.98] transition-all flex items-center justify-center gap-2 mt-2 shadow-lg shadow-[#a9b994]/15">
-            <span>Continuar al Pago Seguro</span>
-            <ArrowRight className="w-4 h-4" />
-          </button>
-        </form>
-      </CardWrapper>
-    );
-  }
-
-  /* ── TRIAL STEP 2 (Payment) ───────────────────────────────── */
-  if (view === 'TRIAL_STEP2') {
-    return (
-      <CardWrapper>
-        <BackBtn onClick={() => { resetError(); setIsProcessing(false); setView('TRIAL_STEP1'); }} disabled={isProcessing} />
-        <div className="flex items-center gap-3 mb-7">
-          <div className="p-2 rounded-xl bg-[#a9b994]/15 border border-[#a9b994]/30">
-            <CreditCard className="w-5 h-5 text-[#a9b994]" />
-          </div>
-          <div>
-            <h2 className="text-xl font-black text-white">Paso 2: Pago Seguro</h2>
-            <p className="text-xs text-stone-500">Aceptamos Visa, Mastercard, AMEX · Procesado por Tilopay</p>
-          </div>
-        </div>
-
-        {error && <ErrorBox msg={error} />}
-
-        <form onSubmit={handleTrialContinue} className="space-y-4">
-          <div className="p-5 rounded-2xl bg-[#a9b994]/10 border border-[#a9b994]/30 text-center mb-6">
-            <ShieldCheck className="w-10 h-10 text-[#a9b994] mx-auto mb-3" />
-            <h4 className="text-white font-black text-lg mb-2">Pago 100% Seguro</h4>
-            <p className="text-xs text-stone-400 leading-relaxed">
-              Al continuar, serás redirigido a la bóveda segura de <strong>TiloPay Costa Rica</strong> para digitar los datos de tu tarjeta con encriptación bancaria. Saborai POS nunca almacena tu tarjeta.
-            </p>
-          </div>
-
-          <div className="p-4 rounded-xl bg-[#a9b994]/8 border border-[#a9b994]/25 flex items-center justify-between">
-            <div>
-              <span className="font-bold text-white text-sm block">Plan Pro · 14 Días Gratis</span>
-              <span className="text-stone-500 text-xs">Luego ₡45,000 / mes · Cancela cuando quieras</span>
-            </div>
-            <span className="text-[#a9b994] font-black text-lg">₡0</span>
-          </div>
-
-          <div className="flex items-start gap-2.5 text-xs text-stone-500">
-            <ShieldCheck className="w-4 h-4 text-[#a9b994] shrink-0 mt-0.5" />
-            <span>Serás redirigido a TiloPay. No se realizará ningún cobro durante la prueba de 14 días.</span>
-          </div>
-
-          <button type="submit" disabled={isProcessing} className="w-full py-4 bg-[#a9b994] text-stone-900 rounded-xl font-bold text-sm hover:bg-[#bccaad] active:scale-[0.98] transition-all flex items-center justify-center gap-2 disabled:opacity-60 shadow-lg shadow-[#a9b994]/15">
-            {isProcessing ? <span className="animate-pulse">Redirigiendo a TiloPay...</span> : <><CreditCard className="w-4 h-4" /><span>Ir al Pago Seguro</span></>}
+          <button type="submit" disabled={isProcessing} className="w-full py-4 bg-[#a9b994] text-stone-900 rounded-xl font-bold text-sm hover:bg-[#bccaad] active:scale-[0.98] transition-all flex items-center justify-center gap-2 mt-2 shadow-lg shadow-[#a9b994]/15 disabled:opacity-60">
+            {isProcessing ? <span className="animate-pulse">Creando cuenta...</span> : <><span>Crear cuenta y comenzar prueba</span><ArrowRight className="w-4 h-4" /></>}
           </button>
         </form>
       </CardWrapper>
@@ -625,7 +619,7 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
           </div>
           <h2 className="text-3xl font-black text-white mb-3">¡Prueba Activada!</h2>
           <p className="text-stone-400 max-w-xs mx-auto text-sm leading-relaxed">
-            Tu periodo de 14 días comenzó hoy. Redirigiendo a Saborai POS...
+            Tu prueba de 14 días está activa. El precio del plan es ₡39.900 al mes por restaurante; esta alta no procesó un pago inmediato. Las condiciones de renovación automática deben confirmarse antes de cualquier cargo posterior. Redirigiendo a Saborai POS...
           </p>
         </div>
       </div>

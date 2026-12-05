@@ -12,12 +12,6 @@ import {
   Loader2, 
   CheckCircle2, 
   ArrowLeft,
-  DollarSign,
-  Utensils,
-  Layers,
-  Edit3,
-  Key,
-  RotateCw
 } from 'lucide-react';
 import { MenuItem, TaxRegime } from '../types';
 import { soundService } from '../services/soundEffects';
@@ -27,7 +21,7 @@ export interface ExtractedProduct {
   id: string;
   nombre: string;
   descripcion: string;
-  precio: number;
+  precio: number | null;
   categoria: string;
   selected: boolean;
   tipo_producto?: string;
@@ -39,7 +33,7 @@ export interface ExtractedCategory {
   productos: Array<{
     nombre: string;
     descripcion?: string;
-    precio: number;
+    precio: number | null;
     tipo_producto?: string;
     cabys?: string;
   }>;
@@ -76,23 +70,13 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
   const [newCatInput, setNewCatInput] = useState<string>('');
   const [showAddCatInput, setShowAddCatInput] = useState(false);
 
-  // IA API Key manual override (persisted in localStorage)
-  const [customApiKey, setCustomApiKey] = useState<string>(() => {
-    return (typeof localStorage !== 'undefined' ? (localStorage.getItem('saborai_gemini_api_key') || localStorage.getItem('saborai_ai_api_key')) : '') || '';
-  });
-  const [showApiKeyInput, setShowApiKeyInput] = useState(false);
-  const [isGoogleDenied, setIsGoogleDenied] = useState(false);
-  const [isHighDemand, setIsHighDemand] = useState(false);
-
-  // Sincronizar clave guardada cada vez que se abre el modal
+  // Retirar claves de proveedores guardadas por versiones antiguas del cliente.
   useEffect(() => {
-    if (isOpen && typeof localStorage !== 'undefined') {
-      const saved = (localStorage.getItem('saborai_gemini_api_key') || localStorage.getItem('saborai_ai_api_key') || '').trim();
-      if (saved) {
-        setCustomApiKey(saved);
-      }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('saborai_gemini_api_key');
+      localStorage.removeItem('saborai_ai_api_key');
     }
-  }, [isOpen]);
+  }, []);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -150,8 +134,6 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
     setFilePreviewUrl(null);
     setStep('upload');
     setErrorMsg(null);
-    setIsGoogleDenied(false);
-    setIsHighDemand(false);
     setExtractedProducts([]);
   };
 
@@ -215,62 +197,36 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
     try {
       // 1. Optimizar y convertir archivo a Base64
       const { dataUri: fileDataUri, mimeType: resolvedMime } = await prepareFileDataUri(selectedFile);
-
-      // 2. Invocar endpoint seguro /api/parse-menu
-      const effectiveKey = (
-        customApiKey.trim() ||
-        (typeof localStorage !== 'undefined' ? (localStorage.getItem('saborai_gemini_api_key') || localStorage.getItem('saborai_ai_api_key') || '').trim() : '')
-      );
-
-      const finalGeminiKey = effectiveKey;
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json'
-      };
-      if (finalGeminiKey) {
-        headers['x-gemini-api-key'] = finalGeminiKey;
+      if (fileDataUri.length > 4_300_000) {
+        throw new Error('El archivo supera el límite seguro de carga del servidor. Reduce el tamaño del PDF o utiliza una imagen más ligera; no se envió a OpenAI.');
       }
+
+      // 2. Invocar el parser autenticado; las claves del proveedor solo existen en el servidor.
+      const token = typeof localStorage !== 'undefined' ? localStorage.getItem('saborai_token') : null;
+      if (!token) throw new Error('Inicia sesión como ADMIN para analizar la carta.');
 
       const res = await fetch('/api/parse-menu', {
         method: 'POST',
-        headers,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
         body: JSON.stringify({
           fileBase64: fileDataUri,
           mimeType: resolvedMime,
-          customKey: effectiveKey || undefined,
-          geminiApiKey: finalGeminiKey
+          fileName: selectedFile.name
         })
       });
 
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
         const fullMessage = errJson.details || errJson.error || `Error del servidor (${res.status})`;
-        
-        // Si el error es de alta demanda en Gemini
-        if (
-          errJson.isHighDemand ||
-          fullMessage.toLowerCase().includes('high demand') ||
-          fullMessage.toLowerCase().includes('alta demanda') ||
-          fullMessage.toLowerCase().includes('spikes in demand') ||
-          fullMessage.toLowerCase().includes('temporarily')
-        ) {
-          setIsHighDemand(true);
-        } else if (
-          errJson.isGoogleDenied ||
-          fullMessage.toLowerCase().includes('denied access') ||
-          fullMessage.toLowerCase().includes('permission_denied')
-        ) {
-          setIsGoogleDenied(true);
-          setShowApiKeyInput(true);
-        } else if (fullMessage.toLowerCase().includes('api_key') || fullMessage.toLowerCase().includes('api key')) {
-          setShowApiKeyInput(true);
-        }
-
         throw new Error(fullMessage);
       }
 
       const payload = await res.json();
       const menuData = payload.data || payload;
-      setExtractedProvider(payload.provider || 'Gemini 3.8 Flash');
+      setExtractedProvider(payload.provider || 'OpenAI');
       const categorias: ExtractedCategory[] = menuData.categorias || [];
 
       if (!Array.isArray(categorias) || categorias.length === 0) {
@@ -290,7 +246,7 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
               id: `ext_${Date.now()}_${itemCounter}`,
               nombre: prod.nombre.trim(),
               descripcion: prod.descripcion ? prod.descripcion.trim() : '',
-              precio: typeof prod.precio === 'number' ? Math.max(0, prod.precio) : 0,
+              precio: typeof prod.precio === 'number' && Number.isFinite(prod.precio) && prod.precio >= 0 ? prod.precio : null,
               categoria: catName,
               selected: true,
               tipo_producto: prod.tipo_producto || undefined,
@@ -326,10 +282,12 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
 
   // Handlers for editable table
   const handleToggleSelectAll = (checked: boolean) => {
+    setErrorMsg(null);
     setExtractedProducts(prev => prev.map(p => ({ ...p, selected: checked })));
   };
 
   const handleUpdateProduct = (id: string, field: keyof ExtractedProduct, val: any) => {
+    setErrorMsg(null);
     setExtractedProducts(prev => prev.map(p => {
       if (p.id === id) {
         return { ...p, [field]: val };
@@ -348,7 +306,7 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
       id: `manual_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       nombre: '',
       descripcion: '',
-      precio: 0,
+      precio: null,
       categoria: targetCategory,
       selected: true
     };
@@ -372,6 +330,13 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
       setErrorMsg('Debes seleccionar al menos un producto válido para importar al POS.');
       return;
     }
+    const pricedProducts = approvedProducts.filter((product): product is ExtractedProduct & { precio: number } =>
+      typeof product.precio === 'number' && Number.isFinite(product.precio) && product.precio >= 0
+    );
+    if (pricedProducts.length !== approvedProducts.length) {
+      setErrorMsg('Completa el precio de cada producto seleccionado. Los valores que la IA no pudo leer aparecen sin precio; puedes corregirlos o desmarcarlos.');
+      return;
+    }
 
     // Determine station based on category name and tipo_producto
     const guessStation = (cat: string, name: string, tipo?: string): 'Cocina' | 'Bar' | 'Postres' => {
@@ -389,7 +354,7 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
     };
 
     // Build MenuItem objects
-    const newMenuItems: MenuItem[] = approvedProducts.map((p, index) => {
+    const newMenuItems: MenuItem[] = pricedProducts.map((p, index) => {
       const station = guessStation(p.categoria, p.nombre, p.tipo_producto);
       const validCabys = isValidCabys(p.cabys) 
         ? p.cabys! 
@@ -431,7 +396,7 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
               <h2 className="text-base sm:text-lg font-black text-stone-900 tracking-tight flex items-center gap-2">
                 <span>Carga Inteligente de Menú por IA</span>
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                  Claude & Gemini IA
+                  OpenAI
                 </span>
               </h2>
               <p className="text-xs text-stone-500">
@@ -453,115 +418,19 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
           
           {/* Error Banner */}
           {errorMsg && (
-            <div className="mb-4 space-y-3 animate-in fade-in">
-              <div className={`p-3.5 rounded-2xl border flex items-start gap-2.5 text-xs ${
-                isGoogleDenied || isHighDemand
-                  ? 'bg-amber-50 border-amber-300 text-amber-900'
-                  : 'bg-red-50 border-red-200 text-red-800'
-              }`}>
-                <AlertCircle className={`w-4 h-4 shrink-0 mt-0.5 ${isGoogleDenied || isHighDemand ? 'text-amber-600' : 'text-red-600'}`} />
-                <div className="flex-1 space-y-2">
-                  <div>
-                    <span className="font-bold block">
-                      {isHighDemand 
-                        ? 'Alta demanda en Google Gemini:' 
-                        : isGoogleDenied 
-                        ? 'Acceso denegado en Google Cloud (Proyecto Gemini bloqueado):' 
-                        : 'No pudimos procesar el archivo:'}
-                    </span>
-                    <span className="leading-relaxed">{errorMsg}</span>
-                  </div>
-
-                  {isHighDemand && (
-                    <div className="pt-2 flex items-center justify-between gap-3 border-t border-amber-200">
-                      <p className="text-[11px] text-amber-800">
-                        Los picos de demanda en Google suelen durar solo unos segundos.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={handleProcessFileWithAI}
-                        className="px-3.5 py-1.5 bg-amber-800 hover:bg-amber-900 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-xs cursor-pointer shrink-0"
-                      >
-                        <RotateCw className="w-3.5 h-3.5" />
-                        <span>Reintentar ahora</span>
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Inline key configuration right inside the banner */}
-                  {(isHighDemand || isGoogleDenied) && (
-                    <div className="pt-2.5 border-t border-amber-200/90 space-y-2">
-                      <div className="flex items-center justify-between text-[11px] text-amber-950 font-bold">
-                        <span>🔑 Guarda tu clave activa para este navegador:</span>
-                        <span className="text-[10px] text-amber-700 font-normal">(No volverá a fallar)</span>
-                      </div>
-                      <div className="flex gap-2">
-                        <input
-                          type="password"
-                          value={customApiKey}
-                          onChange={(e) => {
-                            const val = e.target.value.trim();
-                            setCustomApiKey(val);
-                            if (typeof localStorage !== 'undefined') {
-                              if (val) {
-                                localStorage.setItem('saborai_gemini_api_key', val);
-                                localStorage.setItem('saborai_ai_api_key', val);
-                              } else {
-                                localStorage.removeItem('saborai_gemini_api_key');
-                                localStorage.removeItem('saborai_ai_api_key');
-                              }
-                            }
-                          }}
-                          placeholder="Pega aquí tu clave de Gemini (AIzaSy...)"
-                          className="flex-1 px-3 py-1.5 bg-white border border-amber-300 rounded-xl text-xs font-mono text-stone-900 outline-none focus:border-emerald-600 focus:ring-1 focus:ring-emerald-600"
-                        />
-                        <button
-                          type="button"
-                          disabled={!customApiKey.trim()}
-                          onClick={() => {
-                            if (customApiKey.trim()) {
-                              if (typeof localStorage !== 'undefined') {
-                                localStorage.setItem('saborai_gemini_api_key', customApiKey.trim());
-                                localStorage.setItem('saborai_ai_api_key', customApiKey.trim());
-                              }
-                              setErrorMsg(null);
-                              handleProcessFileWithAI();
-                            }
-                          }}
-                          className="px-4 py-1.5 bg-stone-900 hover:bg-stone-800 disabled:opacity-40 text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer shrink-0"
-                        >
-                          Guardar y Analizar
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {isGoogleDenied && (
-                    <div className="p-3 bg-white/90 rounded-xl border border-amber-200 text-[11px] text-stone-700 space-y-1.5 shadow-2xs">
-                      <p className="font-bold text-amber-900">
-                        ⚡ Solución recomendada en 1 minuto:
-                      </p>
-                      <ol className="list-decimal list-inside space-y-1 text-stone-600">
-                        <li>
-                          Abre <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer" className="text-emerald-700 font-bold underline">Google AI Studio (Crear clave)</a>.
-                        </li>
-                        <li>
-                          Haz clic en el botón <strong>"Create API Key"</strong> y selecciona <strong>"Create in new project"</strong> (en un proyecto NUEVO, no en el que está bloqueado).
-                        </li>
-                        <li>
-                          Pega tu nueva clave en el campo <strong>"Motor de IA"</strong> abajo o directamente en las variables de entorno de Vercel.
-                        </li>
-                      </ol>
-                    </div>
-                  )}
-                </div>
-                <button 
-                  onClick={() => setErrorMsg(null)}
-                  className="text-stone-400 hover:text-stone-700 font-bold p-1"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+            <div className="mb-4 p-3.5 rounded-2xl border border-red-200 bg-red-50 text-red-800 flex items-start gap-2.5 text-xs animate-in fade-in">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+              <div className="flex-1">
+                <span className="font-bold block">{step === 'preview' ? 'Revisa el menú antes de importar:' : 'No pudimos procesar el archivo:'}</span>
+                <span className="leading-relaxed">{errorMsg}</span>
               </div>
+              <button
+                onClick={() => setErrorMsg(null)}
+                className="text-stone-400 hover:text-stone-700 font-bold p-1"
+                aria-label="Cerrar mensaje"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 
@@ -621,7 +490,7 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
                       Arrastra y suelta tu carta aquí, o <span className="text-emerald-700 underline">haz clic para examinar</span>
                     </p>
                     <p className="text-xs text-stone-500">
-                      Soporta documentos <strong>PDF</strong>, o fotos en <strong>JPG, PNG, WEBP</strong> (hasta 20 MB).
+                      Soporta <strong>PDF</strong> y fotos <strong>JPG, PNG, WEBP</strong> (fotos de hasta 20 MB antes de comprimir; PDF sujeto al límite seguro de carga).
                     </p>
                   </div>
                 )}
@@ -638,73 +507,8 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
                 </div>
               )}
 
-              {/* Multi-Engine API Key Box (Manual override or Server ENV) */}
-              <div className="p-3 bg-stone-50 border border-stone-200/90 rounded-2xl text-xs space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-stone-800 font-bold">
-                    <Key className="w-3.5 h-3.5 text-emerald-700" />
-                    <span>Motor de IA (Claude / Gemini)</span>
-                    {customApiKey ? (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                        {customApiKey.startsWith('sk-ant-') ? 'Claude Key activa ✓' : 'Gemini Key activa ✓'}
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-stone-500 font-normal">
-                        (Usa el motor IA configurado en el servidor por defecto)
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowApiKeyInput(!showApiKeyInput)}
-                    className="text-[11px] text-emerald-700 hover:text-emerald-900 font-bold underline cursor-pointer"
-                  >
-                    {showApiKeyInput ? 'Ocultar' : customApiKey ? 'Editar clave' : 'Configurar clave'}
-                  </button>
-                </div>
-
-                {showApiKeyInput && (
-                  <div className="pt-2 border-t border-stone-200 space-y-2 animate-in fade-in">
-                    <div className="flex gap-2">
-                      <input
-                        type="password"
-                        value={customApiKey}
-                        onChange={(e) => {
-                          const val = e.target.value.trim();
-                          setCustomApiKey(val);
-                          if (val) {
-                            localStorage.setItem('saborai_gemini_api_key', val);
-                          } else {
-                            localStorage.removeItem('saborai_gemini_api_key');
-                          }
-                        }}
-                        placeholder="sk-ant-... (Claude) o AIzaSy... (Gemini)"
-                        className="flex-1 px-3 py-1.5 bg-white border border-stone-300 rounded-xl text-xs font-mono text-stone-900 outline-none focus:border-emerald-600 focus:ring-1 focus:ring-emerald-600"
-                      />
-                      {customApiKey && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setCustomApiKey('');
-                            localStorage.removeItem('saborai_gemini_api_key');
-                          }}
-                          className="px-3 py-1.5 bg-stone-200 hover:bg-stone-300 text-stone-700 rounded-xl text-xs font-bold transition-colors cursor-pointer"
-                        >
-                          Limpiar
-                        </button>
-                      )}
-                    </div>
-                    {customApiKey && (
-                      <p className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1">
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Clave guardada para futuros usos en este navegador.</span>
-                      </p>
-                    )}
-                    <p className="text-[11px] text-stone-500">
-                      💡 <strong>¿Por qué funciona al pegarla aquí?</strong> Porque esta clave nueva que creaste tiene cuota fresca y sin congestión. Para que funcione en todos tus dispositivos sin tener que escribirla nunca más, actualiza la variable <code className="bg-stone-200 px-1 rounded text-stone-800 font-mono">GEMINI_API_KEY</code> en tu panel de <strong>Vercel</strong> (Project Settings → Environment Variables) con esta misma clave.
-                    </p>
-                  </div>
-                )}
+              <div className="p-3 bg-stone-50 border border-stone-200/90 rounded-2xl text-xs text-stone-600">
+                La carta se procesa en el servidor con OpenAI; ninguna clave del proveedor se guarda ni se envía desde este navegador.
               </div>
 
               {/* Instructions Pill Cards */}
@@ -715,7 +519,7 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
                 </div>
                 <div className="p-3 bg-stone-50 rounded-2xl border border-stone-100 flex items-start gap-2.5">
                   <span className="w-5 h-5 rounded-full bg-stone-200 font-bold text-stone-700 flex items-center justify-center shrink-0 text-[10px]">2</span>
-                  <span><strong>Extracción IA:</strong> Gemini detecta secciones, nombres, descripciones y precios.</span>
+                  <span><strong>Extracción IA:</strong> OpenAI detecta secciones, nombres, descripciones y precios.</span>
                 </div>
                 <div className="p-3 bg-stone-50 rounded-2xl border border-stone-100 flex items-start gap-2.5">
                   <span className="w-5 h-5 rounded-full bg-stone-200 font-bold text-stone-700 flex items-center justify-center shrink-0 text-[10px]">3</span>
@@ -946,15 +750,22 @@ export const MenuUploaderModal: React.FC<MenuUploaderModalProps> = ({
 
                           {/* Price Input */}
                           <td className="py-2 px-3">
-                            <div className="flex items-center gap-1 border-b border-transparent hover:border-stone-300 focus-within:border-emerald-600 focus-within:bg-white px-1.5 py-1 rounded">
+                            <div
+                              className={`flex items-center gap-1 border-b px-1.5 py-1 rounded ${item.precio === null ? 'border-amber-400 bg-amber-50' : 'border-transparent hover:border-stone-300'} focus-within:border-emerald-600 focus-within:bg-white`}
+                              title={item.precio === null ? 'Precio no detectado: edítalo antes de importar' : undefined}
+                            >
                               <span className="text-stone-400 font-bold">₡</span>
                               <input
                                 type="number"
                                 min={0}
                                 step="any"
-                                value={item.precio || ''}
-                                onChange={(e) => handleUpdateProduct(item.id, 'precio', Math.max(0, parseFloat(e.target.value) || 0))}
-                                placeholder="0"
+                                value={item.precio ?? ''}
+                                onChange={(e) => {
+                                  const rawPrice = e.target.value;
+                                  const parsedPrice = rawPrice === '' ? null : Number(rawPrice);
+                                  handleUpdateProduct(item.id, 'precio', typeof parsedPrice === 'number' && Number.isFinite(parsedPrice) ? Math.max(0, parsedPrice) : null);
+                                }}
+                                placeholder={item.precio === null ? 'Sin precio' : '0'}
                                 className="w-full font-bold text-stone-900 bg-transparent outline-none text-right"
                               />
                             </div>

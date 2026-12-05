@@ -26,7 +26,6 @@ import {
   ArrowUpRight
 } from 'lucide-react';
 import { SubscriptionPlan } from '../types';
-import { tilopayService } from '../services/tilopayService';
 
 interface LandingPageProps {
   onStartDemo: (plan: SubscriptionPlan) => void;
@@ -95,9 +94,9 @@ function useTyping(words: string[], speed = 80, pause = 2200) {
 }
 
 export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPOS }) => {
-  const [selectedCurrency, setSelectedCurrency] = useState<'CRC' | 'USD'>('CRC');
   const [selectedPlanModal, setSelectedPlanModal] = useState<SubscriptionPlan | null>(null);
   const [showSuccessOnboarding, setShowSuccessOnboarding] = useState(false);
+  const [isSubmittingRegistration, setIsSubmittingRegistration] = useState(false);
   const [restaurantName, setRestaurantName] = useState('');
   const [ownerEmail, setOwnerEmail] = useState('');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -112,13 +111,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
   const { ref: statsRef, inView: statsInView } = useInView();
 
   const typingText = useTyping(
-    ['predice tus quiebres', 'sugiere maridajes', 'audita tu Hacienda', 'analiza rentabilidad'],
+    ['ordena tus mesas', 'importa tu carta', 'organiza tus turnos', 'consulta a Nyza'],
     70,
     2200
   );
 
-  const stat1 = useCountUp(98, 1500, statsInView);
-  const stat2 = useCountUp(40, 1600, statsInView);
+  const stat1 = useCountUp(1, 1500, statsInView);
+  const stat2 = useCountUp(39900, 1600, statsInView);
   const stat3 = useCountUp(14, 1200, statsInView);
 
   useEffect(() => {
@@ -144,63 +143,24 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
 
   const plans = [
     {
-      id: 'express' as SubscriptionPlan,
-      name: 'Express',
-      subtitle: 'Cafés y Food Trucks',
-      priceCRC: '₡22,000',
-      priceUSD: '$42',
-      period: '/ mes',
-      features: [
-        'Hasta 2 dispositivos simultáneos',
-        'Toma de pedidos y mapa de mesas',
-        'Facturación Electrónica Hacienda v4.4',
-        'Impresión térmica USB y Bluetooth',
-        'Soporte estándar vía WhatsApp',
-      ],
-      popular: false,
-      accent: '#a9b994',
-      buttonText: 'Elegir Plan Express',
-    },
-    {
       id: 'pro' as SubscriptionPlan,
-      name: 'Pro Restaurante',
-      subtitle: 'El más elegido en CR',
-      priceCRC: '₡45,000',
-      priceUSD: '$86',
-      period: '/ mes',
+      name: 'Plan único',
+      subtitle: 'Un perfil para cada restaurante',
+      priceCRC: '₡39,900',
+      period: '/ mes por restaurante',
       features: [
-        'Dispositivos ilimitados (Móvil, Tablet, PC)',
-        'Saborai Copilot IA - Asistente en mesa',
-        'Control de Recetas y Escandallos automáticos',
-        'Subcuentas y división de cuentas en mesa',
-        'KDS Cocina y Bar con alertas de tiempo',
-        'Sincronización Offline en Red Local (Mesh)',
-        'Importar Menú desde PDF o Fotos con IA',
-        'Soporte 24/7 con Auto-Reparación IA',
+        'Menú, precios, salones y mesas',
+        'Comandas, KDS y reservas',
+        'Apertura y cierre de caja, arqueo, ingresos/egresos, reporte Z e informes básicos de ventas',
+        'Personal con usuarios, roles y PIN',
+        'Recetas y existencias básicas; no incluye compras ni costeo completo',
+        'Hacienda disponible al configurar las credenciales de cada restaurante',
+        'Importación de carta desde imagen o PDF con IA y Nyza como asistente; algunas acciones requieren confirmación',
+        'Prueba de 14 días por restaurante/perfil; las sucursales dentro del perfil no multiplican el cobro',
       ],
       popular: true,
       accent: '#588157',
-      buttonText: 'Probar 14 Días Gratis',
-    },
-    {
-      id: 'multibranch' as SubscriptionPlan,
-      name: 'Multi-Sucursal',
-      subtitle: 'Cadenas y Franquicias',
-      priceCRC: '₡85,000',
-      priceUSD: '$162',
-      period: '/ mes por sucursal',
-      features: [
-        'Todo lo incluido en el Plan Pro',
-        'Gestión centralizada de menú y precios',
-        'Consolidación financiera y stock',
-        'Multi-caja y conciliación Tilopay',
-        'Soporte prioritario 24/7 y Onboarding VIP',
-        'Importar Menú desde PDF o Fotos con IA',
-        'Auto-Reparación IA del sistema incluida',
-      ],
-      popular: false,
-      accent: '#3b3733',
-      buttonText: 'Contratar Multi-Sucursal',
+      buttonText: 'Comenzar prueba gratis',
     },
   ];
 
@@ -208,27 +168,27 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
     {
       emoji: '🧠',
       label: 'IA Nativa',
-      title: 'Saborai Copilot',
-      badge: 'Solo en Saborai',
-      desc: 'La IA predecirá quiebres de inventario, sugerirá maridajes y auditará códigos CABYS sin salir del sistema.',
+      title: 'Nyza, asistente de SaborAI',
+      badge: 'Asistencia con IA',
+      desc: 'Nyza ayuda con consultas y tareas asistidas en el POS. Revisa sus respuestas: algunas acciones requieren confirmación.',
       color: '#588157',
       chat: [
-        { role: 'ai', msg: 'El lomo de res se agotará en 2 días.' },
-        { role: 'user', msg: 'Mesa 7 pide ribeye. ¿Vino?' },
-        { role: 'ai', msg: 'Malbec Reserva. Marida perfectamente.' },
+        { role: 'ai', msg: '¿En qué puedo ayudarte con la operación?' },
+        { role: 'user', msg: 'Ayúdame a revisar esta tarea.' },
+        { role: 'ai', msg: 'Te muestro la información para que la confirmes.' },
       ],
     },
     {
       emoji: '🏛️',
       label: 'Hacienda v4.4',
       title: 'Facturación Electrónica',
-      badge: 'Certificado Hacienda',
-      desc: 'Emisión de XML firmado según Hacienda v4.4. Clave 50 dígitos, IVA diferenciado (13%, 4%, 2%, 1%, Exento).',
+      badge: 'Configura por restaurante',
+      desc: 'Funciones de Hacienda disponibles después de configurar las credenciales fiscales de cada restaurante y verificar sus datos.',
       color: '#3b3733',
       chat: [
-        { role: 'ai', msg: 'Factura FE-001 enviada a Hacienda.' },
-        { role: 'user', msg: 'Nota de crédito.' },
-        { role: 'ai', msg: 'Nota NC-001 generada.' },
+        { role: 'ai', msg: 'Credenciales del restaurante configuradas.' },
+        { role: 'user', msg: 'Revisar un comprobante.' },
+        { role: 'ai', msg: 'Revisa los datos antes de emitir.' },
       ],
     },
     {
@@ -236,77 +196,77 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
       label: 'KDS Cocina',
       title: 'Pantallas KDS',
       badge: 'Multi-Estación',
-      desc: 'Comandas en tiempo real para cocina y bar con enrutamiento automático y alertas de preparación.',
+      desc: 'Envía comandas a las pantallas KDS para apoyar la coordinación entre salón, cocina y bar.',
       color: '#a9b994',
       chat: [
-        { role: 'ai', msg: 'Mesa 3: 2x Ceviche. En espera 4 min.' },
-        { role: 'user', msg: 'Ribeye Mesa 7 demorado.' },
-        { role: 'ai', msg: 'Alerta enviada. 18 min (umbral: 15).' },
+        { role: 'ai', msg: 'Comanda de Mesa 3 recibida.' },
+        { role: 'user', msg: 'Revisar pedidos pendientes.' },
+        { role: 'ai', msg: 'Consulta las comandas en pantalla.' },
       ],
     },
     {
       emoji: '⚗️',
-      label: 'Escandallos',
-      title: 'Recetas Vivas',
-      badge: 'Control Total',
-      desc: 'Cada venta descuenta gramos exactos e insumos para controlar mermas y rentabilidad real por plato.',
+      label: 'Recetas e inventario',
+      title: 'Control básico de insumos',
+      badge: 'Sin compras ni costeo completo',
+      desc: 'Registra recetas y existencias básicas para dar seguimiento a los insumos del restaurante.',
       color: '#588157',
       chat: [
-        { role: 'ai', msg: 'Venta Ribeye: -315g res. Stock: 2.4 kg.' },
-        { role: 'user', msg: '¿Rentabilidad actual?' },
-        { role: 'ai', msg: 'Ceviche: margen 18%. Costos subieron.' },
+        { role: 'ai', msg: 'Receta guardada en el catálogo.' },
+        { role: 'user', msg: 'Revisar existencias.' },
+        { role: 'ai', msg: 'Consulta las cantidades registradas.' },
       ],
     },
     {
       emoji: '📡',
-      label: 'Modo Offline',
-      title: 'Red Local Mesh',
-      badge: 'Sin Interrupciones',
-      desc: 'Si el internet falla, la red local sigue funcionando. Todo se sincroniza automáticamente al reconectar.',
+      label: 'Sincronización',
+      title: 'Datos del restaurante',
+      badge: 'Según conexión disponible',
+      desc: 'SaborAI sincroniza información entre dispositivos conectados. La disponibilidad de funciones depende de la conexión; no se garantiza operación offline completa.',
       color: '#3b3733',
       chat: [
-        { role: 'ai', msg: 'Modo Offline activo. Red local OK.' },
-        { role: 'user', msg: 'Mesa 2 cuenta.' },
-        { role: 'ai', msg: 'Cola Hacienda: 3 facturas pendientes.' },
+        { role: 'ai', msg: 'Datos del restaurante sincronizados.' },
+        { role: 'user', msg: '¿Está disponible la última actualización?' },
+        { role: 'ai', msg: 'Revisa el estado de conexión del dispositivo.' },
       ],
     },
     {
       emoji: '🖨️',
-      label: 'Impresión',
-      title: 'Enrutador Inteligente',
-      badge: 'Plug and Print',
-      desc: 'Conecta impresoras IP, Bluetooth o USB. Enruta platos a cocina y bebidas al bar automáticamente.',
+      label: 'Personal',
+      title: 'Usuarios, roles y PIN',
+      badge: 'Accesos del restaurante',
+      desc: 'Administra usuarios y permisos del personal con roles y PIN.',
       color: '#a9b994',
       chat: [
-        { role: 'ai', msg: 'Impresora Cocina IP 192.168.1.10: OK.' },
-        { role: 'user', msg: 'Se desconectó la cocina.' },
-        { role: 'ai', msg: 'Comanda redirigida a la impresora de bar.' },
+        { role: 'ai', msg: 'Perfil de personal actualizado.' },
+        { role: 'user', msg: '¿Quién tiene acceso a caja?' },
+        { role: 'ai', msg: 'Revisa los permisos asignados a cada usuario.' },
       ],
     },
     {
       emoji: '📄',
       label: 'Menú IA',
-      title: 'Importar Menú Mágico',
-      badge: 'Ahorra horas',
-      desc: 'Sube una foto o PDF de tu menú actual y la IA extraerá platillos, precios y descripciones automáticamente. Configura tu POS en minutos.',
+      title: 'Importar carta con IA',
+      badge: 'Imagen o PDF',
+      desc: 'Carga una imagen o PDF de tu carta para ayudar a preparar el menú y sus precios. Revisa y confirma los datos importados.',
       color: '#588157',
       chat: [
         { role: 'user', msg: 'Subí el menú en PDF.' },
-        { role: 'ai', msg: 'Detecté 28 platillos. Creando catálogo...' },
-        { role: 'ai', msg: '¡Listo! 28 productos con precios y categorías.' },
+        { role: 'ai', msg: 'Preparando los productos detectados...' },
+        { role: 'ai', msg: 'Revisa y confirma los productos antes de guardarlos.' },
       ],
     },
     {
       emoji: '🛡️',
-      label: 'Soporte 24/7',
-      title: 'Auto-Reparación IA',
-      badge: 'Tu TI virtual',
-      desc: 'Si algo falla, díselo a Nysa y el sistema se diagnosticará y reparará a sí mismo. Sin esperar técnicos ni tickets de soporte.',
+      label: 'Caja y reportes',
+      title: 'Control de operación',
+      badge: 'Cierres y reporte Z',
+      desc: 'Consulta apertura y cierre de caja, arqueos, ingresos y egresos, reporte Z e informes básicos de ventas.',
       color: '#3b3733',
       chat: [
-        { role: 'user', msg: 'Algo no funciona bien en caja.' },
-        { role: 'ai', msg: 'Escaneando módulos... Conflicto de caché detectado.' },
-        { role: 'ai', msg: '¡Reparado! Sistema operando al 100%.' },
+        { role: 'user', msg: '¿Qué puedo revisar al cerrar caja?' },
+        { role: 'ai', msg: 'Revisa el arqueo y los movimientos del turno.' },
+        { role: 'ai', msg: 'Consulta el reporte Z y los informes básicos.' },
       ],
     },
   ];
@@ -316,22 +276,22 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
       icon: '📱',
       title: 'Salonero en Mesa',
       subtitle: 'iPad / Tablet',
-      desc: 'Toma el pedido desde la mesa. Llega en segundos a cocina y bar. Sin errores.',
-      steps: ['Selecciona mesa', 'Agrega items', 'Sugerencia de IA', 'Envía a cocina'],
+      desc: 'Toma pedidos desde las mesas y envía las comandas a cocina y bar.',
+      steps: ['Selecciona mesa', 'Agrega productos', 'Revisa el pedido', 'Envía la comanda'],
     },
     {
       icon: '🖥️',
       title: 'Caja Rápida',
       subtitle: 'Pantalla Táctil',
-      desc: 'Cobro en mostrador. Subcuentas, split y pagos mixtos. Factura Hacienda al instante.',
-      steps: ['Selección rápida', 'Split de cuenta', 'Cobro Tilopay', 'Factura inmediata'],
+      desc: 'Registra cobros y movimientos de caja; Hacienda depende de la configuración fiscal del restaurante.',
+      steps: ['Selecciona productos', 'Registra el pago', 'Revisa el cierre', 'Consulta el reporte Z'],
     },
     {
       icon: '📊',
       title: 'Admin Remoto',
       subtitle: 'Smartphone',
-      desc: 'Monitorea ventas y alertas proactivas desde cualquier lugar.',
-      steps: ['Dashboard en vivo', 'Alertas IA', 'Reportes Z', 'Control de Menú'],
+      desc: 'Consulta informes básicos y administra la operación del restaurante.',
+      steps: ['Consulta ventas', 'Revisa el reporte Z', 'Administra el menú', 'Gestiona al personal'],
     },
   ];
 
@@ -340,21 +300,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
   const [phone, setPhone] = useState('');
   const [password, setPassword] = useState('');
 
-  // Rutas directas generadas en TiloPay (el cliente configurará los enlaces reales aquí)
-  const tilopayLinks: Record<SubscriptionPlan, string> = {
-    express: selectedCurrency === 'CRC' ? 'https://tp.cr/l/TnpZek5nPT18MQ==' : 'https://tp.cr/l/TnpZMU1RPT18MQ==',
-    pro: selectedCurrency === 'CRC' ? 'https://tp.cr/l/TnpZME9RPT18MQ==' : 'https://tp.cr/l/TnpZMU1nPT18MQ==',
-    multibranch: selectedCurrency === 'CRC' ? 'https://tp.cr/l/TnpZMU1BPT18MQ==' : 'https://tp.cr/l/TnpZMU13PT18MQ=='
-  };
-
-  const handleDirectRegistrationAndPayment = async (e: React.FormEvent) => {
+  const handleTrialRegistration = async (e: React.FormEvent) => {
     e.preventDefault();
     setCheckoutError(null);
-    
     if (!selectedPlanModal) return;
 
+    setIsSubmittingRegistration(true);
     try {
-      // 1. Register the user before redirecting to TiloPay
       const res = await fetch('/api/auth/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -369,29 +321,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
       });
 
       const data = await res.json();
-      
       if (!res.ok) {
         setCheckoutError(data.error || 'Error al registrar usuario. Por favor intenta de nuevo.');
-        return; // Detener flujo, no redirigir a TiloPay
+        return;
       }
 
-      // Guardar temporalmente como respaldo local (útil para la simulación frontend sin backend real)
-      const pendingUser = {
-        id: Date.now().toString(),
-        name: ownerName,
-        email: ownerEmail,
-        phone: phone,
-        restaurantName: restaurantName,
-        role: 'ADMIN',
-        active: true
-      };
-      localStorage.setItem('saborai_pending_user', JSON.stringify(pendingUser));
+      setShowSuccessOnboarding(true);
     } catch (err) {
-      console.error('Error registrando usuario antes del pago:', err);
+      console.error('Error al crear la cuenta de prueba:', err);
+      setCheckoutError('No se pudo crear la cuenta. Revisa tu conexión e intenta de nuevo.');
+    } finally {
+      setIsSubmittingRegistration(false);
     }
-
-    const directLink = tilopayLinks[selectedPlanModal] || tilopayLinks.pro;
-    window.location.href = directLink;
   };
 
   useEffect(() => {
@@ -559,7 +500,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
             </h1>
 
             <p className="lp-slide-up text-lg sm:text-xl text-[#6b686d] mb-8 max-w-3xl mx-auto leading-relaxed" style={{ animationDelay: '.2s' }}>
-              Conoce a <strong>Nyza Copilot</strong>: comanda por voz, previene quiebres de inventario, audita Hacienda DGT v4.4 en tiempo real y repara fallos técnicos sin necesidad de soporte humano.
+              Gestiona menú, mesas, comandas, caja, personal y reportes desde un solo POS. <strong>Nyza</strong> te asiste; revisa y confirma las acciones que correspondan.
             </p>
 
             <div className="lp-slide-up flex flex-col sm:flex-row items-center justify-center gap-4 mb-14" style={{ animationDelay: '.3s' }}>
@@ -568,7 +509,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
                 className="lp-beam w-full sm:w-auto px-8 py-4 rounded-full font-black text-white hover:scale-105 active:scale-95 transition-all shadow-xl shadow-[#588157]/20 flex items-center justify-center gap-2 cursor-pointer"
                 style={{ background: '#588157' }}
               >
-                Comenzar Prueba Gratis (14 Días) <ArrowRight className="w-4 h-4" />
+                Ver plan único y prueba de 14 días <ArrowRight className="w-4 h-4" />
               </button>
               <button
                 onClick={() => setDemoEmailModal(true)}
@@ -630,7 +571,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
                       <div className="flex items-center gap-2.5">
                         <Sparkles className="w-4 h-4 text-[#a9b994] shrink-0" />
                         <span className="text-xs text-stone-200">
-                          <strong>Sugerencia Nyza:</strong> ¿Ofrecer Maridaje Copa Malbec (+₡4,500)?
+                          <strong>Nyza:</strong> Sugerencia disponible para revisar y confirmar.
                         </span>
                       </div>
                       <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded-lg bg-[#a9b994] text-stone-900 shrink-0">
@@ -665,26 +606,26 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
 
                       <div className="p-2.5 rounded-xl bg-stone-900 border border-stone-800 text-xs">
                         <div className="flex items-center gap-1.5 text-amber-400 font-bold mb-1">
-                          <Zap className="w-3.5 h-3.5" /> Predicción de Inventario
+                          <Zap className="w-3.5 h-3.5" /> Existencias básicas
                         </div>
                         <p className="text-stone-300 text-[11px]">
-                          Quedan 4 porciones de Ribeye. Alerta emitida a cocina y barra.
+                          Consulta las existencias registradas para el restaurante.
                         </p>
                       </div>
 
                       <div className="p-2.5 rounded-xl bg-stone-900 border border-stone-800 text-xs">
                         <div className="flex items-center gap-1.5 text-emerald-400 font-bold mb-1">
-                          <ShieldCheck className="w-3.5 h-3.5" /> Autodiagnóstico 24/7
+                          <ShieldCheck className="w-3.5 h-3.5" /> Reportes de caja
                         </div>
                         <p className="text-stone-300 text-[11px]">
-                          0 errores en red local. Base de datos sincronizada al 100%.
+                          Consulta cierres, movimientos y reporte Z.
                         </p>
                       </div>
                     </div>
                   </div>
 
                   <div className="mt-4 pt-3 border-t border-stone-800/80 text-[11px] text-stone-400 flex items-center justify-between">
-                    <span>Modo Mesh Offline</span>
+                    <span>Estado de conexión</span>
                     <span className="text-emerald-400 font-bold">● En Línea</span>
                   </div>
                 </div>
@@ -692,7 +633,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
             </div>
 
             <div className="lp-slide-up mt-10 flex flex-wrap items-center justify-center gap-6 text-xs font-bold text-[#588157] uppercase tracking-wider" style={{ animationDelay: '.5s' }}>
-              {['Comanda por Voz con Nyza', 'Predicción de Mermas', 'Hacienda v4.4 en 1 Clic', 'Red Mesh Local Offline', 'Pagos Tilopay & WhatsApp'].map((t) => (
+              {['Menú, salones y mesas', 'Comandas, KDS y reservas', 'Caja y reporte Z', 'Personal, roles y PIN', 'Importación de carta con IA'].map((t) => (
                 <span key={t} className="flex items-center gap-1.5 bg-white/80 px-3.5 py-1.5 rounded-full border border-[#a9b994]/30 shadow-xs">
                   <CheckCircle2 className="w-3.5 h-3.5 text-[#588157]" /> {t}
                 </span>
@@ -705,9 +646,9 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
         <section className="py-16 bg-white border-y border-[#a9b994]/20" ref={statsRef}>
           <div className="max-w-6xl mx-auto px-4 grid grid-cols-1 sm:grid-cols-3 gap-10 text-center">
             {[
-              { val: stat1, s: '%', l: 'Eficiencia en Comanda' },
-              { val: stat2, s: '%', l: 'Ahorro de Tiempo en Caja' },
-              { val: stat3, s: ' días', l: 'Prueba Completamente Gratis' },
+              { val: stat1, s: '', l: 'Plan único por restaurante' },
+              { val: `₡${stat2.toLocaleString('es-CR')}`, s: '', l: 'al mes por restaurante' },
+              { val: stat3, s: ' días', l: 'de prueba por perfil' },
             ].map((s, i) => (
               <div key={i}>
                 <div className="text-5xl font-black text-[#588157] mb-2">{s.val}{s.s}</div>
@@ -773,21 +714,11 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
         {/* PRICING */}
         <section id="pricing" className="py-28 max-w-7xl mx-auto px-4">
           <div className="text-center mb-16">
-            <h2 className="text-4xl font-black mb-4 text-[#3b3733]">Planes Transparentes</h2>
-            <div className="inline-flex bg-[#f4f7f0] p-1 rounded-xl border border-[#a9b994]/30">
-              {(['CRC', 'USD'] as const).map(c => (
-                <button
-                  key={c}
-                  onClick={() => setSelectedCurrency(c)}
-                  className={`px-6 py-2 rounded-lg text-xs font-bold transition-all ${selectedCurrency === c ? 'bg-white text-[#588157] shadow-sm' : 'text-[#6b686d]'}`}
-                >
-                  {c}
-                </button>
-              ))}
-            </div>
+            <h2 className="text-4xl font-black mb-4 text-[#3b3733]">Plan único, precio claro</h2>
+            <p className="text-sm text-[#6b686d]">Un perfil por restaurante; las sucursales dentro del perfil no multiplican el cobro.</p>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+          <div className="grid grid-cols-1 max-w-xl mx-auto gap-8">
             {plans.map(pl => (
               <div key={pl.id} className={`bg-white rounded-3xl p-8 border ${pl.popular ? 'border-[#588157] shadow-xl relative' : 'border-[#a9b994]/30 shadow-sm'} flex flex-col lp-card`}>
                 {pl.popular && <div className="absolute top-0 inset-x-0 h-1.5 bg-[#588157]" />}
@@ -795,7 +726,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
                 <p className="text-[#a9b994] font-bold text-xs uppercase tracking-widest mb-2">{pl.subtitle}</p>
                 <h3 className="text-2xl font-black text-[#3b3733] mb-4">{pl.name}</h3>
                 <div className="text-4xl font-black text-[#588157] mb-6">
-                  {selectedCurrency === 'CRC' ? pl.priceCRC : pl.priceUSD} <span className="text-sm text-[#6b686d] font-semibold">{pl.period}</span>
+                  {pl.priceCRC} <span className="text-sm text-[#6b686d] font-semibold">{pl.period}</span>
                 </div>
                 <ul className="space-y-4 mb-8 flex-1">
                   {pl.features.map((f, i) => (
@@ -817,7 +748,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
           <div className="absolute inset-0 bg-[#588157]/10" />
           <div className="relative z-10 max-w-3xl mx-auto">
             <h2 className="text-4xl font-black mb-6">Simplifica la gestión hoy mismo.</h2>
-            <p className="text-lg text-white/70 mb-10">Únete a la evolución del software gastronómico en Costa Rica. Sin permanencia.</p>
+            <p className="text-lg text-white/70 mb-10">Prueba SaborAI POS por 14 días. Luego, ₡39.900 al mes por restaurante.</p>
             <button onClick={() => { const el = document.getElementById('pricing'); if(el) el.scrollIntoView({ behavior: 'smooth' }); }} className="px-10 py-5 rounded-full font-black text-[#3b3733] bg-white hover:scale-105 transition-transform shadow-xl flex items-center justify-center gap-2 mx-auto">
               Probar 14 Días Gratis <ArrowRight className="w-5 h-5 text-[#588157]" />
             </button>
@@ -828,7 +759,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
       {/* FOOTER */}
       <footer className="py-12 bg-[#fcfeff] border-t border-[#a9b994]/20 text-center text-sm text-[#6b686d]">
         <BrandLogo variant="full" size="sm" tone="web" srcOverride="/assets/landing-restore-20261120/NewLogoPrincipal.png" />
-        <p className="mt-4 max-w-md mx-auto">Software de Punto de Venta con IA para Restaurantes en Costa Rica. Facturación Hacienda y Tilopay Integrado.</p>
+        <p className="mt-4 max-w-md mx-auto">Software de punto de venta para restaurantes en Costa Rica. Hacienda disponible al configurar los datos fiscales de cada restaurante.</p>
         <div className="mt-5 flex flex-wrap items-center justify-center gap-x-5 gap-y-2 text-xs font-bold text-[#588157]">
           <a href="/privacy-policy" className="hover:underline">Política de Privacidad</a>
           <a href="/terms-of-service" className="hover:underline">Condiciones de Servicio</a>
@@ -837,7 +768,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
         <p className="mt-2 text-xs text-[#a9b994]">Propiedad de Maikol Rafael Matamoros Fernández</p>
       </footer>
       
-      {/* MODAL TILOPAY DIRECTO */}
+      {/* TRIAL REGISTRATION MODAL */}
       {selectedPlanModal && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-[#3b3733]/40 backdrop-blur-sm lp-fade-in">
           <div className="bg-white rounded-3xl p-8 max-w-md w-full shadow-2xl relative max-h-[90vh] overflow-y-auto">
@@ -848,18 +779,20 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
               <div className="p-3 rounded-xl bg-[#f4f7f0]"><CreditCard className="w-6 h-6 text-[#588157]" /></div>
               <div>
                 <h3 className="text-lg font-black text-[#3b3733]">Registro de Cuenta</h3>
-                <p className="text-xs text-[#6b686d]">Plan seleccionado: {selectedPlanModal.toUpperCase()}</p>
+                <p className="text-xs text-[#6b686d]">Plan único · ₡39.900 al mes por restaurante</p>
               </div>
             </div>
             
             {showSuccessOnboarding ? (
               <div className="text-center py-10 space-y-4">
                 <CheckCircle2 className="w-16 h-16 text-[#588157] mx-auto animate-bounce" />
-                <h4 className="text-2xl font-black text-[#3b3733]">¡Bienvenido a Saborai!</h4>
-                <p className="text-sm text-[#6b686d]">Iniciando tu sesión de inmediato...</p>
+                <h4 className="text-2xl font-black text-[#3b3733]">¡Tu cuenta está creada!</h4>
+                <p className="text-sm text-[#6b686d]">La prueba de 14 días empieza al crear el perfil. Inicia sesión en el POS con el correo y la contraseña que registraste.</p>
+                <p className="text-xs text-[#6b686d]">El cobro recurrente no se activa desde este flujo; la renovación automática aún no está verificada.</p>
+                <button type="button" onClick={() => onEnterPOS(false)} className="w-full py-3 bg-[#588157] text-white rounded-xl font-bold">Ir a iniciar sesión</button>
               </div>
             ) : (
-              <form onSubmit={handleDirectRegistrationAndPayment} className="space-y-4">
+              <form onSubmit={handleTrialRegistration} className="space-y-4">
                 {checkoutError && (
                   <div className="p-3 mb-4 rounded-xl bg-red-50 border border-red-200 text-red-600 text-sm text-center font-medium">
                     {checkoutError}
@@ -876,13 +809,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onStartDemo, onEnterPO
                 <div className="bg-[#f4f7f0] p-4 rounded-2xl text-center border border-[#a9b994]/30 mt-4">
                   <ShieldCheck className="w-6 h-6 text-[#588157] mx-auto mb-2" />
                   <p className="text-xs text-[#6b686d] leading-relaxed">
-                    Al continuar, crearás tu cuenta de Saborai y serás redirigido a TiloPay para realizar el primer pago de tu mensualidad de forma segura.
+                    Al continuar, crearás un perfil de restaurante con 14 días de prueba. No se solicita tarjeta ni se procesa un pago en este registro. La suscripción mensual cuesta ₡39.900 por restaurante; el cobro recurrente aún no está habilitado en este flujo.
                   </p>
                 </div>
 
-                <button type="submit" className="w-full py-4 mt-2 bg-[#588157] text-white rounded-xl font-bold hover:scale-[1.02] shadow-md transition-transform flex items-center justify-center gap-2">
-                  <span>Ir al Pago Seguro</span>
-                  <ArrowRight className="w-4 h-4" />
+                <button type="submit" disabled={isSubmittingRegistration} className="w-full py-4 mt-2 bg-[#588157] text-white rounded-xl font-bold hover:scale-[1.02] shadow-md transition-transform flex items-center justify-center gap-2 disabled:opacity-70">
+                  <span>{isSubmittingRegistration ? 'Creando cuenta...' : 'Crear cuenta y comenzar prueba'}</span>
+                  {!isSubmittingRegistration && <ArrowRight className="w-4 h-4" />}
                 </button>
               </form>
             )}

@@ -10,7 +10,7 @@ export const initialTenant: TenantInfo = {
   plan: 'pro',
   status: 'ACTIVE',
   currency: 'CRC',
-  monthlyFee: 45000,
+  monthlyFee: 39900,
   taxRegime: 'TRADITIONAL',
   includeService10ByDefault: true,
   zones: [],

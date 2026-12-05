@@ -47,6 +47,23 @@ test('el formulario demo envía solo el correo al endpoint absoluto POS usando s
   assert.deepEqual(JSON.parse(mock.calls[0].init.body), { email: 'demo@example.test' });
 });
 
+test('el Preview no envía datos al POS productivo aunque haya un fetch disponible', async () => {
+  const originalWindow = globalThis.window;
+  globalThis.window = { location: { hostname: 'saborai-landing-isolated-preview.vercel.app' } };
+  const mock = mockFetch({ success: true });
+
+  try {
+    await assert.rejects(
+      registerDemo('demo@example.test', mock.fetcher),
+      /deshabilitados en Preview/,
+    );
+    assert.equal(mock.calls.length, 0);
+  } finally {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  }
+});
+
 test('un rechazo simulado del POS produce error y la capa de formulario no oculta el rechazo', async () => {
   const mock = mockFetch({ error: 'Registro rechazado por mock' }, 409);
 

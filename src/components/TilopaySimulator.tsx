@@ -75,9 +75,9 @@ export const TilopaySimulator: React.FC<TilopaySimulatorProps> = ({
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#6b686d]/15">
         <div>
-          <h2 className="text-2xl font-black text-[#3b3733]">Integración Recurrente Tilopay Costa Rica</h2>
+          <h2 className="text-2xl font-black text-[#3b3733]">Simulador local de eventos TiloPay</h2>
           <p className="text-xs text-[#6b686d]">
-            Servidor Webhook (POST /api/v1/webhooks/tilopay) con validación estricta de firma HMAC SHA-256.
+            Esta pantalla solo simula cambios de estado en la interfaz; no envía eventos ni confirma que TiloPay esté configurado en producción.
           </p>
         </div>
 
@@ -102,7 +102,7 @@ export const TilopaySimulator: React.FC<TilopaySimulatorProps> = ({
           <div className="bg-[#fcfeff] border border-[#6b686d]/20 rounded-3xl p-6 shadow-sm space-y-4">
             <h3 className="font-bold text-sm text-[#3b3733] flex items-center gap-2">
               <CreditCard className="w-4 h-4 text-[#a9b994]" />
-              <span>Simulador de Eventos de Cobro Tilopay</span>
+              <span>Simulador local (no cobra)</span>
             </h3>
 
             {/* Event Selector */}
@@ -174,10 +174,10 @@ export const TilopaySimulator: React.FC<TilopaySimulatorProps> = ({
             <div className="p-3.5 rounded-2xl bg-gray-50 border border-gray-100 text-xs space-y-1.5 font-mono">
               <div className="flex justify-between">
                 <span className="text-[#6b686d]">Endpoint:</span>
-                <span className="font-bold text-[#3b3733]">POST /api/v1/webhooks/tilopay</span>
+                <span className="font-bold text-[#3b3733]">Payload de ejemplo; endpoint no verificado</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#6b686d]">x-tilopay-signature:</span>
+                <span className="text-[#6b686d]">Firma de ejemplo (no validada):</span>
                 <span className="text-[#a9b994] font-bold truncate max-w-[220px]">{hmacSignature}</span>
               </div>
             </div>
@@ -195,7 +195,7 @@ export const TilopaySimulator: React.FC<TilopaySimulatorProps> = ({
               ) : (
                 <>
                   <Send className="w-4 h-4 text-[#a9b994]" />
-                  <span>Disparar Webhook Tilopay al Servidor</span>
+                  <span>Simular evento local</span>
                 </>
               )}
             </button>

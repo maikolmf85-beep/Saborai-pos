@@ -77,7 +77,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onOpenNo
         plan: 'pro',
         status: 'ACTIVE',
         currency: 'CRC',
-        monthlyFee: 45000,
+        monthlyFee: 39900,
         zones: [],
         menuCategories: []
       };
@@ -130,7 +130,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onOpenNo
         plan: 'pro',
         status: 'ACTIVE',
         currency: 'CRC',
-        monthlyFee: 45000,
+        monthlyFee: 39900,
         zones: [],
         menuCategories: []
       };
@@ -160,19 +160,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onOpenNo
     };
 
     const demoTenant: TenantInfo = {
-      id: 'tenant_demo',
-      name: 'Mi Restaurante',
-      cedulaJuridica: '',
-      email: 'admin@saborai.site',
-      phone: '',
-      location: '',
-      plan: 'pro',
-      status: 'ACTIVE',
-      currency: 'CRC',
-      monthlyFee: 45000,
-      zones: [],
-      menuCategories: []
-    };
+        id: 'tenant_demo',
+        name: 'Mi Restaurante',
+        cedulaJuridica: '',
+        email: 'admin@saborai.site',
+        phone: '',
+        location: '',
+        plan: 'pro',
+        status: 'ACTIVE',
+        currency: 'CRC',
+        monthlyFee: 39900,
+        zones: [],
+        menuCategories: []
+      };
 
     try {
       localStorage.setItem('saborai_user', JSON.stringify(demoUser));
@@ -491,7 +491,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLoginSuccess, onOpenNo
                       plan: 'pro',
                       status: 'ACTIVE',
                       currency: 'CRC',
-                      monthlyFee: 45000,
+                      monthlyFee: 39900,
                       zones: [],
                       menuCategories: []
                     };

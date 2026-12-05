@@ -447,11 +447,6 @@ export const Navbar: React.FC<NavbarProps> = ({
               <ChefHat className="w-5 h-5" />
             </div>
             <span className="text-[10px] font-bold tracking-tight mt-0.5">Cocina</span>
-            {tenant.plan === 'express' && (
-              <span className="absolute top-1 right-2 text-[8px] font-bold bg-stone-800 text-stone-300 px-1 rounded-sm border border-stone-700">
-                PRO
-              </span>
-            )}
           </button>
 
           {/* 3. Caja & Facturación */}
@@ -589,9 +584,8 @@ export const Navbar: React.FC<NavbarProps> = ({
               onClick={() => setActiveTab('kds')}
               icon={<ChefHat className="w-5 h-5 transition-transform group-hover:scale-105" />}
               label="Cocina & Bar (KDS)"
-              sublabel={tenant.plan === 'express' ? "Requiere Plan Pro · Comandas" : "Monitor de comandas en vivo"}
+              sublabel="Monitor de comandas en vivo"
               isActive={activeTab === 'kds'}
-              badge={tenant.plan === 'express' ? <span className="absolute -top-1 -right-1 text-[8px] font-bold bg-stone-800 text-stone-300 px-1 rounded-sm border border-stone-700">PRO</span> : undefined}
             />
 
             {/* Menú y Catálogo */}

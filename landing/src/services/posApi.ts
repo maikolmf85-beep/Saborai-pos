@@ -1,6 +1,22 @@
 import type { SubscriptionPlan } from '../types';
 
-export const POS_API_ORIGIN = 'https://pos.saborai.site';
+const configuredApiOrigin = typeof import.meta.env !== 'undefined'
+  ? import.meta.env.VITE_POS_API_ORIGIN?.trim()
+  : undefined;
+
+export const POS_API_ORIGIN = configuredApiOrigin || 'https://pos.saborai.site';
+
+function assertPreviewDoesNotUseProduction(): void {
+  if (typeof window === 'undefined') return;
+
+  const hostname = window.location.hostname.toLowerCase();
+  const isOfficialLanding = hostname === 'saborai.site' || hostname === 'www.saborai.site';
+  const isProductionApi = new URL(POS_API_ORIGIN).hostname.toLowerCase() === 'pos.saborai.site';
+
+  if (!isOfficialLanding && isProductionApi) {
+    throw new Error('Los formularios están deshabilitados en Preview para evitar crear registros en producción. Configura VITE_POS_API_ORIGIN con un backend de pruebas.');
+  }
+}
 
 export interface RegistrationPayload {
   email: string;
@@ -21,6 +37,7 @@ async function postPosJson<TResponse>(
   request: typeof fetch,
   fallbackError: string,
 ): Promise<TResponse> {
+  assertPreviewDoesNotUseProduction();
   const response = await request(new URL(path, POS_API_ORIGIN), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
