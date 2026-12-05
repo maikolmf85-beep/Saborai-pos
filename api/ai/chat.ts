@@ -3,6 +3,8 @@ import dotenv from 'dotenv';
 import { authenticateRequest, handleOptions, setCorsHeaders } from '../_utils/security.js';
 import { AIConfigurationError, OpenAIResponsesError, extractFunctionCalls, extractResponseText, getOpenAIConfig, requestOpenAIResponse } from '../_utils/openaiResponses.js';
 import { buildNyzaOpenAIRequest, mapNyzaFunctionCallToAction } from '../_utils/nyzaOpenAI.js';
+import { getNyzaIntent } from '../_utils/nyzaIntent.js';
+import { withNyzaProductGuidance } from '../_utils/nyzaProductGuidance.js';
 
 try {
   dotenv.config();
@@ -48,21 +50,6 @@ function isSimpleGreeting(text: string): boolean {
     .replace(/[!¡?¿.,;:]+/g, ' ')
     .trim();
   return /^(hola|buenas|buenos dias|buenas tardes|buenas noches|pura vida|hey|hi|hello)(\s+(nyza|nysa))?$/.test(normalized);
-}
-
-type Intent = 'support' | 'learning' | 'menu' | 'order' | 'stock' | 'reports' | 'layout' | 'general';
-
-function getIntent(text: string): Intent {
-  const normalized = text.toLocaleLowerCase('es-CR').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-  if (/regla|nota local|aprend|iq|evoluc|heuristic|conocimiento/.test(normalized)) return 'learning';
-  if (/impres|hacienda|factur|base de datos|lento|error|falla|repar|soporte|caja|turno/.test(normalized)) return 'support';
-  if (/mejor/.test(normalized)) return 'learning';
-  if (/stock|inventar|insumo|existencia|agotad|bajo|critico/.test(normalized)) return 'stock';
-  if (/reporte|ventas|vendimos|venta|ingres|ticket promedio|propina|estadistica|cierre/.test(normalized)) return 'reports';
-  if (/salon|mesa|terraza|patio|barra|zona|area/.test(normalized)) return 'layout';
-  if (/comanda|pedido|platillo|producto|menu|hamburgues|rib eye|carne|sin cebolla|pepinillo|termino/.test(normalized)) return 'order';
-  if (/precio|carta|categoria|disponib|bebida|postre/.test(normalized)) return 'menu';
-  return 'general';
 }
 
 function buildStockResponse(menuItems: NonNullable<ChatRequestBody['context']>['menuItems'], totalItemCount?: number): string {
@@ -160,7 +147,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     });
   }
 
-  const intent = getIntent(cleanUserText);
+  const intent = getNyzaIntent(cleanUserText);
   if (intent === 'learning') {
     const response = buildLearningResponse(context.localLearningSummary);
     return res.status(200).json({ success: true, response, rawResponse: response, action: null, provider: 'local-learning-summary' });
@@ -217,18 +204,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const authenticatedUserSummary = authenticatedUser
     ? `sesión autenticada (${authenticatedUser.role || 'USER'})`
     : 'modo demostración sin sesión autenticada';
-  const baseInstruction = `Eres Nyza, el asistente de SaborAI POS para restaurantes de Costa Rica.
-Responde en español costarricense, con precisión y máximo 4 oraciones salvo que el usuario solicite un reporte detallado.
+  const baseInstruction = withNyzaProductGuidance(`Eres Nyza, el asistente de SaborAI POS para restaurantes de Costa Rica.
+Responde en español costarricense, con precisión y máximo 4 oraciones; para una guía de uso puedes dar hasta 5 pasos breves.
 No inventes datos. Si falta información, dilo y pide solo el dato necesario.
-Puedes sugerir modificaciones de comanda de forma contextual, pero siempre como opciones. Ninguna acción se ejecuta hasta que el usuario revise una vista previa y la confirme explícitamente en la interfaz.
+Puedes sugerir modificaciones de comanda de forma contextual, pero siempre como opciones. Una pregunta sobre cómo hacer algo solo pide instrucciones: no propongas ni ejecutes cambios salvo que la persona pida explícitamente la acción. Toda acción permitida requiere vista previa y confirmación explícita en la interfaz.
 Si una acción se propone, nunca afirmes que ya se realizó ni uses lenguaje de resultado completado. No afirmes haber consultado el estado actual de una impresora, una base de datos o Hacienda, ni haber reparado el sistema, si no hay un resultado verificado de una herramienta.
 Para consultas de ventas/reportes no recibes cifras numéricas; no inventes ni estimes resultados.
-Cuando el usuario pida crear una mesa, cambiar de sección o abrir la caja, usa Function Calling con createTable, navigateTo u openCashRegister para proponer una acción, no para afirmar que fue realizada.
+Solo cuando el usuario solicite explícitamente ejecutar la creación de una mesa, cambiar de sección o abrir la caja (no solo pregunte cómo hacerlo), usa Function Calling con createTable, navigateTo u openCashRegister para proponer una acción, no para afirmar que fue realizada.
 Acciones POS que puedes proponer en JSON cuando corresponda: ADD_ITEM {product, quantity, modifiers:[{modifierName, choiceName}]}; ADD_TABLE {name, zone, seats}; ADD_ZONE {name}; ADD_TABLE_RANGE {zone, from, to, seats}; OPEN_REPORTS {range:"today"|"week"|"month"}; TOGGLE_DISH_AVAILABILITY {product, available}; OPEN_SHIFT; y tool_calls de diagnóstico.
 Para crear mesas, usa solo salones configurados. No inventes cifras de inventario, ventas, aprendizaje, métricas globales, IQ ni resultados de reparación.
 El usuario tiene ${authenticatedUserSummary}. Mesa seleccionada: ${tableSummary}.
 Salones configurados: ${zoneList.join(', ') || 'ninguno'}.
-${needsMenu ? `Menú relevante:\n${menuSummary || 'catálogo vacío'}` : 'No se envía el menú para esta consulta.'}`;
+${needsMenu ? `Menú relevante:\n${menuSummary || 'catálogo vacío'}` : 'No se envía el menú para esta consulta.'}`);
   if (!authenticatedUser) {
     return res.status(503).json({ error: 'Nyza requiere una sesión autenticada para usar el asistente de IA.' });
   }

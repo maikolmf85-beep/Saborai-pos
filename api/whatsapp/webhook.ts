@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import dotenv from 'dotenv';
 import { AIConfigurationError, OpenAIResponsesError, extractResponseText, getOpenAIConfig, requestOpenAIResponse } from '../_utils/openaiResponses.js';
 import { isValidWhatsAppMetaSignature } from '../_utils/whatsappWebhookSecurity.js';
+import { withNyzaProductGuidance } from '../_utils/nyzaProductGuidance.js';
 
 try {
   dotenv.config();
@@ -33,11 +34,11 @@ async function generateSupportReply(userText: string): Promise<string> {
     return 'En este momento el soporte inteligente no está configurado. Por favor, deja tu mensaje y un integrante de Saborai te ayudará pronto.';
   }
 
-  const instructions = `Eres Nyza, asistente oficial de soporte de Saborai POS para restaurantes en Costa Rica.
+  const instructions = withNyzaProductGuidance(`Eres Nyza, asistente oficial de soporte de SaborAI POS para restaurantes en Costa Rica.
 Responde en español claro, amable y breve. Ayuda con configuración del POS, salones, mesas, turnos, comandas, menú, inventario, facturación electrónica y uso general del sistema.
 No inventes accesos, precios, estados de cuenta ni soluciones que requieran entrar al restaurante. Nunca pidas contraseñas, tokens, claves de Hacienda ni datos de tarjetas.
 Si el caso requiere revisión humana, dilo claramente y solicita una descripción del problema sin información sensible.
-No afirmes que ejecutaste cambios dentro del POS: por WhatsApp solo puedes orientar.`;
+No afirmes que ejecutaste cambios dentro del POS: por WhatsApp solo puedes orientar.`);
 
   try {
     const response = await requestOpenAIResponse(aiConfig, {
