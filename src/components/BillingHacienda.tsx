@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { getTenantItem, setTenantItem } from '../services/tenantStorage';
 import { 
   Printer, 
@@ -25,13 +25,14 @@ import {
   WifiOff
 } from 'lucide-react';
 import { Table, TableItem, TenantInfo, ElectronicInvoiceCR, SubAccount, UserProfile } from '../types';
-import { generateHaciendaXmlV44, downloadXmlFile, buildClaveYConsecutivo, peekConsecutivoNumber, reserveConsecutivoNumber, randomSecurityCode } from '../services/haciendaXml';
+import { generateHaciendaXmlV44, downloadXmlFile, buildClaveYConsecutivo, peekConsecutivoNumber, randomSecurityCode } from '../services/haciendaXml';
 import { cashShiftService } from '../services/cashShiftService';
 import { haciendaService } from '../services/haciendaService';
 import { inventoryService } from '../services/inventoryService';
 import { printerService } from '../services/printerService';
 import { soundService } from '../services/soundEffects';
 import { PosNotification } from './NotificationToast';
+import { calculateHaciendaTotals, claimInvoiceSideEffect, normalizeReceptorIdentificacion, validateReceptorIdentificacion } from '../services/haciendaRules';
 
 interface BillingHaciendaProps {
   tenant: TenantInfo;
@@ -68,6 +69,11 @@ export const BillingHacienda: React.FC<BillingHaciendaProps> = ({
   const [paperWidth, setPaperWidth] = useState<'80mm' | '58mm'>('80mm');
   const [copiedClave, setCopiedClave] = useState(false);
   const [isInvoiceEmitted, setIsInvoiceEmitted] = useState(false);
+  const [isInvoiceSubmitting, setIsInvoiceSubmitting] = useState(false);
+  const [haciendaEmissionStatus, setHaciendaEmissionStatus] = useState<'PROCESANDO' | 'ACEPTADO' | 'RECHAZADO' | null>(null);
+  const emissionLockRef = useRef(false);
+  const retryInvoiceRef = useRef<ElectronicInvoiceCR | null>(null);
+  const sideEffectsInvoiceRefsRef = useRef(new Set<string>());
   const [showXmlModal, setShowXmlModal] = useState(false);
   const [transferToast, setTransferToast] = useState<string | null>(null);
 
@@ -106,6 +112,7 @@ export const BillingHacienda: React.FC<BillingHaciendaProps> = ({
   const [isFacturaElectronica, setIsFacturaElectronica] = useState(false);
   const [customerName, setCustomerName] = useState('');
   const [customerCedula, setCustomerCedula] = useState('');
+  const [customerIdType, setCustomerIdType] = useState<'01' | '02' | '03' | '04'>('01');
   const [customerEmail, setCustomerEmail] = useState('');
   const [customerActivityCode, setCustomerActivityCode] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'01-Efectivo' | '02-Tarjeta' | '03-SINPE_Movil' | '04-Credito'>('02-Tarjeta');
@@ -129,10 +136,15 @@ export const BillingHacienda: React.FC<BillingHaciendaProps> = ({
     : orderItems.filter(i => (i.subAccountId || 1) === selectedSubAccount);
 
   const isSimplified = tenant.taxRegime === 'SIMPLIFIED';
-  const subtotal = activeItems.reduce((sum, it) => sum + (it.price * it.quantity), 0);
-  const iva13 = isSimplified ? 0 : Math.round(subtotal * 0.13);
-  const servicio10 = includeService10 ? Math.round(subtotal * 0.10) : 0;
-  const total = Math.round(subtotal + iva13 + servicio10);
+  const calculatedTaxes = calculateHaciendaTotals(activeItems, { simplified: isSimplified, includeService10 });
+  const subtotal = calculatedTaxes.subtotal;
+  const ivaTotal = calculatedTaxes.taxTotal;
+  const iva13 = calculatedTaxes.taxByRate['0.13'] || 0;
+  const iva4 = calculatedTaxes.taxByRate['0.04'] || 0;
+  const iva2 = calculatedTaxes.taxByRate['0.02'] || 0;
+  const iva1 = calculatedTaxes.taxByRate['0.01'] || 0;
+  const servicio10 = calculatedTaxes.service10;
+  const total = calculatedTaxes.total;
   const currentRegister = cashShiftService.getCurrentRegister();
   const currentShift = cashShiftService.getActiveShift();
   const isExecutiveOrder = Boolean(selectedTable?.activeOrder?.executiveEmployeeId);
@@ -177,16 +189,18 @@ export const BillingHacienda: React.FC<BillingHaciendaProps> = ({
   const consecutivo = claveInfo.consecutivo;
 
   const handleSearchHacienda = async () => {
-    if (!customerCedula || customerCedula.length < 9) {
-      if (onNotify) onNotify({ id: Date.now().toString(), type: 'HACIENDA_UPDATE', title: 'Cédula inválida', message: 'Ingrese una cédula válida (ej. 101230456 o 3101123456)', timestamp: new Date() });
+    const receptorError = validateReceptorIdentificacion(customerCedula, customerIdType);
+    if (receptorError) {
+      if (onNotify) onNotify({ id: Date.now().toString(), type: 'HACIENDA_UPDATE', title: 'Identificación inválida', message: receptorError, timestamp: new Date() });
       return;
     }
+    const normalizedCustomerId = normalizeReceptorIdentificacion(customerCedula);
     setIsSearchingHacienda(true);
     try {
       // Check local saved customers first
       const customers = getTenantItem<Array<{ cedula: string; name: string; email?: string; activityCode?: string }>>('customers', tenant.id) || [];
       if (customers.length > 0) {
-        const found = customers.find((c: any) => c.cedula.replace(/[-]/g, '') === customerCedula.replace(/[-]/g, ''));
+        const found = customers.find((c: any) => normalizeReceptorIdentificacion(c.cedula) === normalizedCustomerId);
         if (found) {
           setCustomerName(found.name || '');
           setCustomerEmail(found.email || '');
@@ -198,7 +212,7 @@ export const BillingHacienda: React.FC<BillingHaciendaProps> = ({
       }
 
       // Fetch from Hacienda
-      const res = await fetch(`https://api.hacienda.go.cr/fe/ae?identificacion=${customerCedula.replace(/[-]/g, '')}`);
+      const res = await fetch(`https://api.hacienda.go.cr/fe/ae?identificacion=${encodeURIComponent(normalizedCustomerId)}`);
       if (!res.ok) throw new Error('Not found');
       const data = await res.json();
       
@@ -209,7 +223,7 @@ export const BillingHacienda: React.FC<BillingHaciendaProps> = ({
 
       // Guardar en la caché local para modo offline resiliente
       try {
-        const cleanCed = customerCedula.replace(/[-]/g, '');
+        const cleanCed = normalizedCustomerId;
         const updatedList = [
           {
             cedula: cleanCed,
@@ -249,7 +263,7 @@ ${!isSimplified && clave50Digitos ? `🔑 Clave DGT: \`${clave50Digitos}\`\n` : 
 ${itemsSummary}
 
 Subtotal: ₡${subtotal.toLocaleString()}
-${!isSimplified ? `IVA 13%: ₡${iva13.toLocaleString()}\n` : ''}${servicio10 > 0 ? `10% Servicio de Mesa: ₡${servicio10.toLocaleString()}\n` : ''}*TOTAL PAGADO: ₡${total.toLocaleString()}*
+  ${!isSimplified ? `IVA: ₡${ivaTotal.toLocaleString()}\n` : ''}${servicio10 > 0 ? `10% Servicio de Mesa: ₡${servicio10.toLocaleString()}\n` : ''}*TOTAL PAGADO: ₡${total.toLocaleString()}*
 Medio de Pago: ${paymentMethod}
 
 ¡Muchas gracias por su preferencia! Pura Vida. ✨`;
@@ -354,8 +368,8 @@ Medio de Pago: ${paymentMethod}
     },
     receptor: {
       nombre: activeDocType === 'FE' ? customerName : 'Cliente General Contado',
-      tipoIdentificacion: '01-Fisica',
-      identificacion: activeDocType === 'FE' ? customerCedula : '',
+      tipoIdentificacion: customerIdType === '01' ? '01-Fisica' : customerIdType === '02' ? '02-Juridica' : customerIdType === '03' ? '03-DIMEX' : '04-NITE',
+      identificacion: activeDocType === 'FE' ? normalizeReceptorIdentificacion(customerCedula) : '',
       correo: activeDocType === 'FE' ? customerEmail : ''
     },
     tipoDocumento: activeDocType,
@@ -374,12 +388,13 @@ Medio de Pago: ${paymentMethod}
     items: activeItems,
     subtotal,
     iva13,
-    iva4: 0,
-    iva2: 0,
-    iva1: 0,
+    iva4,
+    iva2,
+    iva1,
+    ivaTotal,
     servicio10,
     totalComprobante: total,
-    estadoHacienda: 'ACEPTADO'
+    estadoHacienda: 'PROCESANDO'
   };
 
   const xmlContent = generateHaciendaXmlV44(invoiceObject, tenant);
@@ -394,7 +409,8 @@ Medio de Pago: ${paymentMethod}
     downloadXmlFile(xmlContent, `FacturaElectronica_${clave50Digitos}.xml`);
   };
 
-  const handleEmitToHacienda = () => {
+  const handleEmitToHacienda = async () => {
+    if (emissionLockRef.current || isInvoiceEmitted) return;
     if (!currentShift) {
       if (onNotify) {
         onNotify({
@@ -422,17 +438,22 @@ Medio de Pago: ${paymentMethod}
         }
         return;
       }
+      const receptorError = validateReceptorIdentificacion(customerCedula, customerIdType);
+      if (receptorError) {
+        if (onNotify) onNotify({ id: `err_receptor_${Date.now()}`, type: 'HACIENDA_UPDATE', title: 'Identificación inválida', message: receptorError, timestamp: new Date() });
+        return;
+      }
 
       // Save customer for future
       try {
         let customers = getTenantItem<Array<{ cedula: string; name: string; email?: string; activityCode?: string }>>('customers', tenant.id) || [];
         const newCustomer = {
-          cedula: customerCedula,
+          cedula: normalizeReceptorIdentificacion(customerCedula),
           name: customerName,
           email: customerEmail,
           activityCode: customerActivityCode
         };
-        const existingIdx = customers.findIndex((c: any) => c.cedula.replace(/[-]/g, '') === customerCedula.replace(/[-]/g, ''));
+        const existingIdx = customers.findIndex((c: any) => normalizeReceptorIdentificacion(c.cedula) === normalizeReceptorIdentificacion(customerCedula));
         if (existingIdx >= 0) {
           customers[existingIdx] = newCustomer;
         } else {
@@ -442,63 +463,31 @@ Medio de Pago: ${paymentMethod}
       } catch (err) {}
     }
 
-    setIsInvoiceEmitted(true);
-
-    // Record transaction into active cash shift of the current register
-    let cashAmt = 0;
-    let cardAmt = 0;
-    let sinpeAmt = 0;
-
-    if (paymentMethod === '01-Efectivo') {
-      cashAmt = total;
-    } else if (paymentMethod === '02-Tarjeta') {
-      cardAmt = total;
-    } else if (paymentMethod === '03-SINPE_Movil') {
-      sinpeAmt = total;
-    }
-
-    if (paymentMethod !== '04-Credito') cashShiftService.recordSalePayment({
-      cashAmount: cashAmt,
-      cardAmount: cardAmt,
-      sinpeAmount: sinpeAmt,
-      subtotal,
-      tax: iva13,
-      service10: servicio10,
-      registerId: currentRegister.id,
-      tenantId: tenant.id,
-      actor: currentUser || undefined,
-      reference: clave50Digitos
-    });
-
-    // Deducción automática de insumos e ingredientes del inventario (escandallo)
-    const itemsToDeduct = activeItems.map(it => ({ name: it.name, quantity: it.quantity }));
-    const deductionResult = inventoryService.deductItemsStock(itemsToDeduct, 'SALE_DEDUCTION');
-    if (deductionResult.depletedItems.length > 0 && onNotify) {
-      onNotify({
-        id: `depleted_${Date.now()}`,
+    // Reservar en el servidor antes de cobrar: el contador local no es seguro entre dispositivos.
+    emissionLockRef.current = true;
+    setIsInvoiceSubmitting(true);
+    const emissionDate = new Date();
+    let reservedNumber: number;
+    try {
+      reservedNumber = await haciendaService.reserveConsecutiveNumber(branchCode, terminalCode, docType);
+    } catch (error) {
+      emissionLockRef.current = false;
+      setIsInvoiceSubmitting(false);
+      if (onNotify) onNotify({
+        id: `err_sequence_${Date.now()}`,
         type: 'HACIENDA_UPDATE',
-        title: '⚠️ Insumos agotados en cocina',
-        message: `Los siguientes platillos quedaron agotados: ${deductionResult.depletedItems.join(', ')}`,
+        title: 'No se pudo reservar el consecutivo',
+        message: error instanceof Error ? error.message : 'No se inicia el cobro sin un consecutivo seguro.',
         timestamp: new Date()
       });
+      return;
     }
-
-    // Apertura automática del cajón de dinero (Cash drawer kick ESC p 0 25 250)
-    if (paymentMethod === '01-Efectivo') {
-      printerService.openCashDrawer().catch(() => {});
-    }
-
-    // Feedback auditivo de cobro completado
-    soundService.playSuccessChime();
-
-    // Reservar consecutivo real y construir el comprobante definitivo
-    const emissionDate = new Date();
     const built = buildClaveYConsecutivo({
       cedula: effectiveCedula,
       branchCode,
       terminalCode,
       tipo: docType,
-      numero: reserveConsecutivoNumber(branchCode, terminalCode, docType),
+      numero: reservedNumber,
       fecha: emissionDate
     });
     setEmittedInfo({ clave: built.clave, consecutivo: built.consecutivo, fecha: emissionDate, tipo: docType });
@@ -514,17 +503,78 @@ Medio de Pago: ${paymentMethod}
       tipoDocumento: docType,
       receptor: {
         nombre: docType === 'FE' ? customerName : 'Cliente General Contado',
-        tipoIdentificacion: '01-Fisica',
-        identificacion: docType === 'FE' ? customerCedula : '',
+        tipoIdentificacion: customerIdType === '01' ? '01-Fisica' : customerIdType === '02' ? '02-Juridica' : customerIdType === '03' ? '03-DIMEX' : '04-NITE',
+        identificacion: docType === 'FE' ? normalizeReceptorIdentificacion(customerCedula) : '',
         correo: docType === 'FE' ? customerEmail : ''
       },
       codigoActividadReceptor: docType === 'FE' ? customerActivityCode : undefined,
       fechaEmision: emissionDate.toISOString(),
       estadoHacienda: 'PROCESANDO'
     };
-    finalInvoice.xmlContent = generateHaciendaXmlV44(finalInvoice, tenant);
+    try {
+      finalInvoice.xmlContent = generateHaciendaXmlV44(finalInvoice, tenant);
+    } catch (error) {
+      emissionLockRef.current = false;
+      setIsInvoiceSubmitting(false);
+      setHaciendaEmissionStatus(null);
+      if (onNotify) onNotify({
+        id: `err_xml_${Date.now()}`,
+        type: 'HACIENDA_UPDATE',
+        title: 'No se pudo preparar el comprobante',
+        message: error instanceof Error ? error.message : 'Revise los datos de Hacienda antes de cobrar.',
+        timestamp: new Date()
+      });
+      return;
+    }
+    retryInvoiceRef.current = finalInvoice;
+    setHaciendaEmissionStatus('PROCESANDO');
+    setIsInvoiceEmitted(true);
 
-    haciendaService.emitInvoice(finalInvoice, (status, detail) => {
+    // Guardar pago e inventario solo una vez por clave; el retry reusa este mismo comprobante.
+    if (claimInvoiceSideEffect(finalInvoice.clave50Digitos, sideEffectsInvoiceRefsRef.current)) {
+      let cashAmt = 0;
+      let cardAmt = 0;
+      let sinpeAmt = 0;
+      if (paymentMethod === '01-Efectivo') cashAmt = total;
+      else if (paymentMethod === '02-Tarjeta') cardAmt = total;
+      else if (paymentMethod === '03-SINPE_Movil') sinpeAmt = total;
+
+      if (paymentMethod !== '04-Credito') cashShiftService.recordSalePayment({
+        cashAmount: cashAmt,
+        cardAmount: cardAmt,
+        sinpeAmount: sinpeAmt,
+        subtotal,
+        tax: ivaTotal,
+        service10: servicio10,
+        registerId: currentRegister.id,
+        tenantId: tenant.id,
+        actor: currentUser || undefined,
+        reference: finalInvoice.clave50Digitos
+      });
+
+      const itemsToDeduct = activeItems.map(it => ({ name: it.name, quantity: it.quantity }));
+      const deductionResult = inventoryService.deductItemsStock(itemsToDeduct, 'SALE_DEDUCTION', finalInvoice.clave50Digitos);
+      if (deductionResult.depletedItems.length > 0 && onNotify) {
+        onNotify({
+          id: `depleted_${Date.now()}`,
+          type: 'HACIENDA_UPDATE',
+          title: 'Insumos agotados en cocina',
+          message: `Los siguientes platillos quedaron agotados: ${deductionResult.depletedItems.join(', ')}`,
+          timestamp: new Date()
+        });
+      }
+      if (paymentMethod === '01-Efectivo') printerService.openCashDrawer().catch(() => {});
+      soundService.playSuccessChime();
+    }
+
+    haciendaService.emitInvoice(finalInvoice, (status, detail, completed) => {
+      if (status === 'ACEPTADO' || status === 'RECHAZADO') {
+        setHaciendaEmissionStatus(status);
+      }
+      if (completed || status === 'ACEPTADO' || status === 'RECHAZADO' || status === 'ANULADO') {
+        setIsInvoiceSubmitting(false);
+        emissionLockRef.current = false;
+      }
       let msg = detail || '';
       if (status === 'RECHAZADO' && detail && detail.includes('-408')) {
         msg = 'Error -408 en Hacienda: El Código de Actividad no coincide con su registro en ATV. Vaya a Ajustes → Hacienda y seleccione su actividad inscrita en ATV.';
@@ -618,6 +668,40 @@ Medio de Pago: ${paymentMethod}
     }
   };
 
+  const handleRetryEmission = () => {
+    const sameInvoice = retryInvoiceRef.current;
+    if (!sameInvoice || emissionLockRef.current) return;
+    emissionLockRef.current = true;
+    setIsInvoiceSubmitting(true);
+    setHaciendaEmissionStatus('PROCESANDO');
+    haciendaService.emitInvoice(sameInvoice, (status, detail, completed) => {
+      if (status === 'ACEPTADO' || status === 'RECHAZADO') {
+        setHaciendaEmissionStatus(status);
+      }
+      if (completed || status === 'ACEPTADO' || status === 'RECHAZADO' || status === 'ANULADO') {
+        setIsInvoiceSubmitting(false);
+        emissionLockRef.current = false;
+      }
+      if (status === 'ACEPTADO' || status === 'RECHAZADO') {
+        if (onNotify) onNotify({
+          id: `hacienda_retry_${Date.now()}`,
+          type: status === 'ACEPTADO' ? 'ORDER_READY' : 'HACIENDA_UPDATE',
+          title: status === 'ACEPTADO' ? 'Factura aceptada por Hacienda' : 'Factura rechazada por Hacienda',
+          message: detail || 'Se consultó el estado del mismo comprobante.',
+          timestamp: new Date()
+        });
+      } else if (completed && status === 'PROCESANDO' && onNotify) {
+        onNotify({
+          id: `hacienda_retry_pending_${Date.now()}`,
+          type: 'HACIENDA_UPDATE',
+          title: 'Hacienda sigue procesando',
+          message: detail || 'La consulta terminó sin estado final. Revise el historial más tarde.',
+          timestamp: new Date()
+        });
+      }
+    });
+  };
+
   return (
     <div className="p-4 sm:p-6 max-w-[1700px] mx-auto space-y-6 animate-in fade-in duration-150">
       
@@ -642,7 +726,7 @@ Medio de Pago: ${paymentMethod}
                   ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                   : 'bg-stone-100 text-stone-600 border border-stone-200'
               }`}>
-                {isSimplified ? 'Régimen Simplificado CR (0% IVA • 10% Serv)' : 'Hacienda CR v4.4 (IVA 13%)'}
+                {isSimplified ? 'Régimen Simplificado CR (0% IVA • 10% Serv)' : 'Hacienda CR v4.4 (IVA según tasa del artículo)'}
               </span>
 
               {/* Active Register Chip */}
@@ -1042,7 +1126,18 @@ Medio de Pago: ${paymentMethod}
             {(isFacturaElectronica || isSimplified) ? (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-3 border-t border-stone-100 text-xs font-semibold text-stone-700 animate-in fade-in duration-200">
                 <div className="sm:col-span-2 md:col-span-1">
-                  <label className="block text-[11px] font-bold text-stone-500 uppercase mb-1">Cédula / Identificación</label>
+                  <label className="block text-[11px] font-bold text-stone-500 uppercase mb-1">Tipo de identificación</label>
+                  <select
+                    value={customerIdType}
+                    onChange={(e) => setCustomerIdType(e.target.value as '01' | '02' | '03' | '04')}
+                    className="w-full mb-2 px-3.5 py-2.5 rounded-xl border border-stone-200 bg-stone-50 text-stone-900 focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#588157]/40"
+                  >
+                    <option value="01">01 - Física</option>
+                    <option value="02">02 - Jurídica</option>
+                    <option value="03">03 - DIMEX</option>
+                    <option value="04">04 - NITE</option>
+                  </select>
+                  <label className="block text-[11px] font-bold text-stone-500 uppercase mb-1">Número de identificación</label>
                   <div className="flex items-center gap-2">
                     <input
                       type="text"
@@ -1208,12 +1303,19 @@ Medio de Pago: ${paymentMethod}
           {/* Action Trigger */}
           <button
             onClick={handleEmitToHacienda}
-            className="w-full py-4 bg-stone-900 text-white rounded-2xl font-bold text-sm hover:bg-stone-800 transition-all flex items-center justify-center gap-2 shadow-sm cursor-pointer"
+            disabled={isInvoiceSubmitting || isInvoiceEmitted}
+            className="w-full py-4 bg-stone-900 text-white rounded-2xl font-bold text-sm hover:bg-stone-800 transition-all flex items-center justify-center gap-2 shadow-sm cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
           >
             {isInvoiceEmitted ? (
               <>
-                <CheckCircle2 className="w-4 h-4 text-[#a9b994]" />
-                <span>{isSimplified ? 'Comprobante Registrado con Éxito ✓' : isFacturaElectronica ? 'Factura Transmitida con Éxito a Hacienda CR ✓' : 'Tiquete Electrónico Emitido con Éxito ✓'}</span>
+                {haciendaEmissionStatus === 'ACEPTADO'
+                  ? <CheckCircle2 className="w-4 h-4 text-[#a9b994]" />
+                  : <WifiOff className="w-4 h-4 text-amber-300" />}
+                <span>{haciendaEmissionStatus === 'ACEPTADO'
+                  ? 'Hacienda aceptó el comprobante ✓'
+                  : haciendaEmissionStatus === 'RECHAZADO'
+                    ? 'Hacienda rechazó el comprobante; puede reintentar el mismo envío'
+                    : 'Comprobante en proceso; aún no confirmado por Hacienda'}</span>
               </>
             ) : (
               <>
@@ -1224,6 +1326,17 @@ Medio de Pago: ${paymentMethod}
               </>
             )}
           </button>
+
+          {haciendaEmissionStatus === 'RECHAZADO' && retryInvoiceRef.current && (
+            <button
+              type="button"
+              onClick={handleRetryEmission}
+              disabled={isInvoiceSubmitting}
+              className="w-full py-3 bg-amber-100 hover:bg-amber-200 text-amber-950 rounded-2xl font-bold text-sm disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              Reintentar envío del mismo comprobante (sin duplicar cobro ni inventario)
+            </button>
+          )}
 
           {/* Botón de Envío Directo por WhatsApp tras Cobro */}
           {isInvoiceEmitted && (
@@ -1336,8 +1449,8 @@ Medio de Pago: ${paymentMethod}
               </div>
               {!isSimplified ? (
                 <div className="flex justify-between">
-                  <span>IVA (13%):</span>
-                  <span>₡{iva13.toLocaleString()}</span>
+                  <span>IVA (según tasa):</span>
+                  <span>₡{ivaTotal.toLocaleString()}</span>
                 </div>
               ) : (
                 <div className="flex justify-between text-[9px] text-stone-600">

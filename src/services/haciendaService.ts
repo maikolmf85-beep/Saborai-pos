@@ -1,12 +1,14 @@
-import { ElectronicInvoiceCR, HaciendaConfig, TenantInfo } from '../types';
+import type { ElectronicInvoiceCR, HaciendaConfig, TenantInfo } from '../types';
 import { 
   formatHaciendaDate, 
   validateInvoiceForHacienda, 
   buildClaveYConsecutivo, 
-  generateHaciendaXmlV44, 
-  reserveConsecutivoNumber 
+  generateHaciendaXmlV44
 } from './haciendaXml';
 import { getTenantItem, setTenantItem } from './tenantStorage';
+import { canTransitionHaciendaStatus, normalizeHaciendaStatus } from './haciendaStatus';
+
+type HaciendaStatusChange = (status: string, message?: string, completed?: boolean) => void;
 
 class HaciendaService {
   private invoices: ElectronicInvoiceCR[] = [];
@@ -85,6 +87,20 @@ class HaciendaService {
     return [...this.invoices];
   }
 
+  public async reserveConsecutiveNumber(branchCode: string, terminalCode: string, documentType: 'FE' | 'TE' | 'NC' | 'ND'): Promise<number> {
+    const response = await fetch('/api/hacienda', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...this.getAuthHeaders() },
+      body: JSON.stringify({ action: 'reservar-consecutivo', branchCode, terminalCode, documentType })
+    });
+    const data = await response.json().catch(() => null);
+    const number = Number(data?.consecutivoNumber);
+    if (!response.ok || !data?.success || !Number.isSafeInteger(number) || number < 1 || number > 9999999999) {
+      throw new Error(data?.error || 'No se pudo reservar el consecutivo de forma segura.');
+    }
+    return number;
+  }
+
   public async refreshFromServer(): Promise<void> {
     try {
       const response = await fetch('/api/hacienda-history?limit=250', {
@@ -95,13 +111,17 @@ class HaciendaService {
 
       const remoteInvoices: ElectronicInvoiceCR[] = data.invoices.map((row: any) => {
         const source = row.invoiceData || {};
-        const status = row.status === 'ACCEPTED'
+        const persistedStatus = normalizeHaciendaStatus(row.status);
+        const previousStatus = this.invoices.find(invoice => invoice.clave50Digitos === row.clave)?.estadoHacienda;
+        const status = persistedStatus === 'ACCEPTED'
           ? 'ACEPTADO'
-          : row.status === 'REJECTED'
+          : persistedStatus === 'REJECTED'
             ? 'RECHAZADO'
-            : row.status === 'VOIDED'
+            : persistedStatus === 'VOIDED'
               ? 'ANULADO'
-              : 'PROCESANDO';
+              : persistedStatus === 'PROCESSING' || row.status === 'PENDING'
+                ? 'PROCESANDO'
+                : previousStatus || 'PROCESANDO';
         return {
           ...source,
           clave50Digitos: row.clave,
@@ -122,6 +142,7 @@ class HaciendaService {
           iva4: Number(source.iva4 || 0),
           iva2: Number(source.iva2 || 0),
           iva1: Number(source.iva1 || 0),
+          ivaTotal: Number(source.ivaTotal ?? (Number(source.iva13 || 0) + Number(source.iva4 || 0) + Number(source.iva2 || 0) + Number(source.iva1 || 0))),
           servicio10: Number(source.servicio10 || 0),
           totalComprobante: Number(source.total || row.total || 0),
           estadoHacienda: status,
@@ -182,12 +203,46 @@ class HaciendaService {
     }
   }
 
+  public consultInvoiceStatus(
+    clave: string,
+    onStatusChange?: HaciendaStatusChange,
+    overrideConfig?: HaciendaConfig
+  ): void {
+    const invoice = this.invoices.find(existing => existing.clave50Digitos === clave);
+    if (!invoice) {
+      onStatusChange?.('PROCESANDO', 'No se encontró el comprobante local; no se realizó ningún reenvío.', true);
+      return;
+    }
+    const config = overrideConfig || this.getConfig();
+    const credentials = {
+      atvUsername: config?.atvUsername,
+      atvPassword: config?.atvPassword,
+      environment: config?.environment || 'sandbox'
+    };
+    this.pollStatus(clave, credentials, onStatusChange);
+  }
+
   public emitInvoice(
     invoice: ElectronicInvoiceCR, 
-    onStatusChange?: (status: string, message?: string) => void,
+    onStatusChange?: HaciendaStatusChange,
     overrideConfig?: HaciendaConfig
   ) {
     const activeConfig = overrideConfig || this.getConfig();
+    const priorInvoice = this.invoices.find(existing => existing.clave50Digitos === invoice.clave50Digitos);
+    if (priorInvoice) {
+      const priorStatus = normalizeHaciendaStatus(priorInvoice.estadoHacienda);
+      if (priorStatus === 'PROCESSING') {
+        onStatusChange?.('PROCESANDO', 'La clave ya fue intentada; se consultará su estado, sin reenviar el XML.');
+        this.consultInvoiceStatus(invoice.clave50Digitos, onStatusChange, activeConfig || undefined);
+      } else {
+        const displayStatus = priorStatus === 'ACCEPTED' ? 'ACEPTADO' : priorStatus === 'VOIDED' ? 'ANULADO' : 'RECHAZADO';
+        const message = priorStatus === 'REJECTED'
+          ? 'La clave ya tiene un intento registrado; no se reenvía. Para corregir un rechazo, emita un comprobante sustitutivo con clave nueva.'
+          : 'Este comprobante ya tiene un estado final; no se reenvía.';
+        onStatusChange?.(displayStatus, message, true);
+      }
+      return;
+    }
 
     // Save invoice as processing initially
     const newInvoice: ElectronicInvoiceCR = {
@@ -202,7 +257,7 @@ class HaciendaService {
     if (!activeConfig?.codigoActividad || !/^\d{6}$/.test(activeConfig.codigoActividad.trim())) {
       const message = 'Configure en Hacienda el código de actividad económica de seis dígitos antes de emitir.';
       this.updateInvoiceStatus(invoice.clave50Digitos, 'RECHAZADO', undefined, message);
-      if (onStatusChange) onStatusChange('RECHAZADO', message);
+      if (onStatusChange) onStatusChange('RECHAZADO', message, true);
       return;
     }
 
@@ -210,7 +265,7 @@ class HaciendaService {
     const preflightError = validateInvoiceForHacienda(invoice);
     if (preflightError) {
       this.updateInvoiceStatus(invoice.clave50Digitos, 'RECHAZADO', undefined, preflightError);
-      if (onStatusChange) onStatusChange('RECHAZADO', preflightError);
+      if (onStatusChange) onStatusChange('RECHAZADO', preflightError, true);
       return;
     }
 
@@ -254,16 +309,22 @@ class HaciendaService {
         iva4: invoice.iva4,
         iva2: invoice.iva2,
         iva1: invoice.iva1,
+        ivaTotal: invoice.ivaTotal,
         servicio10: invoice.servicio10,
         ...credentials
       })
     })
     .then(async res => {
       const data = await res.json().catch(() => null);
-      return data || { success: false, error: `Respuesta inválida del servidor (HTTP ${res.status})` };
+      return data ? { ...data, httpStatus: res.status } : { success: false, error: `Respuesta inválida del servidor (HTTP ${res.status})`, httpStatus: res.status };
     })
     .then(data => {
       if (data.success) {
+        if (normalizeHaciendaStatus(data.estado) === 'ACCEPTED') {
+          this.updateInvoiceStatus(invoice.clave50Digitos, 'ACEPTADO', data.signedXmlBase64);
+          onStatusChange?.('ACEPTADO', data.mensaje || 'El comprobante ya fue aceptado por Hacienda.', true);
+          return;
+        }
         // 202: Hacienda recibió el comprobante; la validación es asíncrona. Consultamos el resultado real.
         this.updateInvoiceStatus(invoice.clave50Digitos, 'PROCESANDO', data.signedXmlBase64);
         if (invoice.sustituyeClave) {
@@ -274,25 +335,31 @@ class HaciendaService {
         }
         if (onStatusChange) onStatusChange('PROCESANDO', 'Recibido por Hacienda. Esperando validación...');
         this.pollStatus(invoice.clave50Digitos, credentials, onStatusChange);
+      } else if (data.resultadoIncierto || normalizeHaciendaStatus(data.estado) === 'PROCESSING') {
+        const reason = data.error || 'El envío pudo haber llegado a Hacienda; se conserva en proceso y no se reenvía.';
+        this.updateInvoiceStatus(invoice.clave50Digitos, 'PROCESANDO', data.signedXmlBase64, reason);
+        onStatusChange?.('PROCESANDO', reason);
+        this.pollStatus(invoice.clave50Digitos, credentials, onStatusChange);
       } else {
         const reason = data.error || data.message || 'Rechazado por Hacienda.';
         this.updateInvoiceStatus(invoice.clave50Digitos, 'RECHAZADO', data.signedXmlBase64, reason);
-        if (onStatusChange) onStatusChange('RECHAZADO', reason);
+        if (onStatusChange) onStatusChange('RECHAZADO', reason, true);
         console.error('Hacienda API Error:', data);
       }
     })
     .catch(err => {
       console.error('Hacienda Network Error:', err);
-      const reason = `Error de conexión: ${err.message}`;
-      this.updateInvoiceStatus(invoice.clave50Digitos, 'RECHAZADO', undefined, reason);
-      if (onStatusChange) onStatusChange('RECHAZADO', reason);
+      const reason = `Resultado incierto por conexión: ${err.message}. No se reenvía esta clave; consulte su estado.`;
+      this.updateInvoiceStatus(invoice.clave50Digitos, 'PROCESANDO', undefined, reason);
+      onStatusChange?.('PROCESANDO', reason);
+      this.pollStatus(invoice.clave50Digitos, credentials, onStatusChange);
     });
   }
 
   private pollStatus(
     clave: string,
     credentials: Record<string, any>,
-    onStatusChange?: (status: string, message?: string) => void,
+    onStatusChange?: HaciendaStatusChange,
     attempt = 1
   ) {
     const MAX_ATTEMPTS = 12;
@@ -308,13 +375,13 @@ class HaciendaService {
 
         if (estado === 'aceptado') {
           this.updateInvoiceStatus(clave, 'ACEPTADO');
-          if (onStatusChange) onStatusChange('ACEPTADO', data?.detalle || 'Comprobante aceptado por Hacienda.');
+          if (onStatusChange) onStatusChange('ACEPTADO', data?.detalle || 'Comprobante aceptado por Hacienda.', true);
           return;
         }
         if (estado === 'rechazado') {
           const reason = data?.detalle || 'Comprobante rechazado por Hacienda (sin detalle).';
           this.updateInvoiceStatus(clave, 'RECHAZADO', undefined, reason);
-          if (onStatusChange) onStatusChange('RECHAZADO', reason);
+          if (onStatusChange) onStatusChange('RECHAZADO', reason, true);
           console.error('Hacienda rechazó el comprobante:', data);
           return;
         }
@@ -325,12 +392,12 @@ class HaciendaService {
       if (attempt < MAX_ATTEMPTS) {
         this.pollStatus(clave, credentials, onStatusChange, attempt + 1);
       } else if (onStatusChange) {
-        onStatusChange('PROCESANDO', 'Hacienda aún está procesando el comprobante. Revise el historial más tarde.');
+        onStatusChange('PROCESANDO', 'Hacienda aún está procesando el comprobante. Revise el historial más tarde.', true);
       }
     }, attempt === 1 ? 2500 : 5000);
   }
 
-  public resendInvoice(clave: string, onStatusChange?: (status: string, message?: string) => void) {
+  public async resendInvoice(clave: string, onStatusChange?: HaciendaStatusChange) {
     // Compatibilidad con llamadas antiguas: nunca se reenvía una clave rechazada,
     // porque Hacienda exige un comprobante nuevo que indique la sustitución.
     return this.replaceRejectedInvoice(clave, onStatusChange);
@@ -339,24 +406,24 @@ class HaciendaService {
   /**
    * Sustituye un comprobante rechazado por Hacienda.
    * El original permanece inalterado como RECHAZADO y el nuevo documento recibe
-   * una clave/consecutivo propios y referencia TipoDocIR 10.
+   * una clave/consecutivo propios y referencia TipoDocIR con código 16.
    */
-  public replaceRejectedInvoice(
+  public async replaceRejectedInvoice(
     clave: string,
-    onStatusChange?: (status: string, message?: string) => void,
+    onStatusChange?: HaciendaStatusChange,
     tenant?: TenantInfo
-  ): ElectronicInvoiceCR | null {
+  ): Promise<ElectronicInvoiceCR | null> {
     const original = this.invoices.find(i => i.clave50Digitos === clave);
     if (!original) {
-      onStatusChange?.('RECHAZADO', 'No se encontró el comprobante original para sustituir.');
+      onStatusChange?.('RECHAZADO', 'No se encontró el comprobante original para sustituir.', true);
       return null;
     }
     if (original.estadoHacienda !== 'RECHAZADO') {
-      onStatusChange?.(original.estadoHacienda, 'Solo se pueden sustituir comprobantes con rechazo definitivo de Hacienda.');
+      onStatusChange?.(original.estadoHacienda, 'Solo se pueden sustituir comprobantes con rechazo definitivo de Hacienda.', true);
       return null;
     }
     if (original.sustituidoPorClave) {
-      onStatusChange?.('PROCESANDO', `Este comprobante ya tiene un sustituto: ${original.sustituidoPorClave}.`);
+      onStatusChange?.('PROCESANDO', `Este comprobante ya tiene un sustituto: ${original.sustituidoPorClave}.`, true);
       return null;
     }
 
@@ -375,7 +442,7 @@ class HaciendaService {
       haciendaConfig: cfg || undefined
     };
     if (!cfg && !activeTenant.haciendaConfig) {
-      onStatusChange?.('RECHAZADO', 'Configure Hacienda antes de emitir el comprobante sustitutivo.');
+      onStatusChange?.('RECHAZADO', 'No se envió a Hacienda: configure Hacienda antes de emitir el comprobante sustitutivo.', true);
       return null;
     }
 
@@ -383,7 +450,14 @@ class HaciendaService {
     const branch = original.emisor.sucursal || cfg?.sucursal || activeTenant.haciendaConfig?.sucursal || '001';
     const terminal = original.emisor.terminal || cfg?.terminal || activeTenant.haciendaConfig?.terminal || '00001';
     const fechaEmision = new Date();
-    const numero = reserveConsecutivoNumber(branch, terminal, tipoDocumento);
+    let numero: number;
+    try {
+      numero = await this.reserveConsecutiveNumber(branch, terminal, tipoDocumento);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'No se pudo reservar un consecutivo seguro.';
+      onStatusChange?.('RECHAZADO', `No se envió a Hacienda: no se pudo reservar un consecutivo seguro. ${detail}`, true);
+      return null;
+    }
     const built = buildClaveYConsecutivo({
       cedula: original.emisor.cedulaJuridica,
       branchCode: branch,
@@ -407,14 +481,18 @@ class HaciendaService {
         clave: original.clave50Digitos,
         fechaEmision: formatHaciendaDate(new Date(original.fechaEmision as any)),
         tipoDoc: tipoDocumento,
-        codigo: '10',
+        codigo: '16',
         razon: `Sustitución de comprobante rechazado por el Ministerio de Hacienda${original.errorMensaje ? `: ${original.errorMensaje.slice(0, 220)}` : ''}`
       }
     };
-    sustituto.xmlContent = generateHaciendaXmlV44(sustituto, activeTenant);
+    try {
+      sustituto.xmlContent = generateHaciendaXmlV44(sustituto, activeTenant);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Error desconocido al generar el XML.';
+      onStatusChange?.('RECHAZADO', `No se envió a Hacienda: falló la generación del XML sustitutivo. El consecutivo ${sustituto.consecutivo} quedó consumido y no se reutilizará. ${detail}`, true);
+      return null;
+    }
 
-    this.invoices = [sustituto, ...this.invoices.map(i => i.clave50Digitos === original.clave50Digitos ? original : i)];
-    this.persist();
     onStatusChange?.('PROCESANDO', `Emitiendo comprobante sustitutivo ${sustituto.clave50Digitos}.`);
     this.emitInvoice(sustituto, onStatusChange, activeTenant.haciendaConfig || cfg || undefined);
     return sustituto;
@@ -422,18 +500,18 @@ class HaciendaService {
 
   public async voidInvoice(
     clave: string, 
-    onStatusChange?: (status: string, message?: string) => void,
+    onStatusChange?: HaciendaStatusChange,
     tenant?: TenantInfo
   ) {
     const inv = this.invoices.find(i => i.clave50Digitos === clave);
-    if (!inv) return;
-    if (inv.estadoHacienda !== 'ACEPTADO') {
-      if (onStatusChange) onStatusChange(inv.estadoHacienda, 'Solo un comprobante aceptado puede anularse mediante Nota de Crédito. Un comprobante rechazado debe sustituirse.');
+    if (!inv) {
+      onStatusChange?.('RECHAZADO', 'No se encontró el comprobante para anular.', true);
       return;
     }
-    this.updateInvoiceStatus(clave, 'ANULADO');
-    if (onStatusChange) onStatusChange('ANULADO', 'Factura marcada como anulada.');
-
+    if (inv.estadoHacienda !== 'ACEPTADO') {
+      if (onStatusChange) onStatusChange(inv.estadoHacienda, 'Solo un comprobante aceptado puede anularse mediante Nota de Crédito. Un comprobante rechazado debe sustituirse.', true);
+      return;
+    }
     // Emisión oficial de Nota de Crédito Electrónica v4.4 a Hacienda
     const cfg = this.getConfig();
     if (cfg && (cfg.atvUsername || tenant?.haciendaConfig?.atvUsername)) {
@@ -453,7 +531,13 @@ class HaciendaService {
 
       const branch = inv.emisor.sucursal || cfg.sucursal || '001';
       const terminal = inv.emisor.terminal || cfg.terminal || '00001';
-      const ncNumero = reserveConsecutivoNumber(branch, terminal, 'NC');
+      let ncNumero: number;
+      try {
+        ncNumero = await this.reserveConsecutiveNumber(branch, terminal, 'NC');
+      } catch (error) {
+        onStatusChange?.('ACEPTADO', error instanceof Error ? error.message : 'No se pudo reservar un consecutivo seguro; la factura continúa aceptada.', true);
+        return;
+      }
       const now = new Date();
       const { clave: ncClave, consecutivo: ncConsecutivo } = buildClaveYConsecutivo({
         cedula: inv.emisor.cedulaJuridica,
@@ -484,8 +568,15 @@ class HaciendaService {
       notaCredito.xmlContent = ncXml;
 
       if (onStatusChange) onStatusChange('PROCESANDO', 'Emitiendo Nota de Crédito v4.4 a Hacienda...');
-      this.emitInvoice(notaCredito, onStatusChange);
+      this.emitInvoice(notaCredito, (status, message, completed) => {
+        if (status === 'ACEPTADO') this.updateInvoiceStatus(clave, 'ANULADO');
+        onStatusChange?.(status, message, completed);
+      }, activeTenant.haciendaConfig || cfg);
+      return;
     }
+
+    this.updateInvoiceStatus(clave, 'ANULADO');
+    if (onStatusChange) onStatusChange('ANULADO', 'Factura marcada como anulada localmente.', true);
   }
 
   private updateInvoiceStatus(
@@ -494,6 +585,11 @@ class HaciendaService {
     signedXmlBase64?: string,
     errorMensaje?: string
   ) {
+    const currentInvoice = this.invoices.find(inv => inv.clave50Digitos === clave);
+    const currentStatus = normalizeHaciendaStatus(currentInvoice?.estadoHacienda);
+    const nextStatus = normalizeHaciendaStatus(status);
+    if (currentStatus && nextStatus && !canTransitionHaciendaStatus(currentStatus, nextStatus)) return;
+
     this.invoices = this.invoices.map(inv => {
       if (inv.clave50Digitos === clave) {
         let signedXmlContent = inv.signedXmlContent;

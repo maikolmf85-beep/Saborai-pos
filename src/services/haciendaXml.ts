@@ -1,6 +1,14 @@
-import { ElectronicInvoiceCR, TableItem, TenantInfo } from '../types';
+import type { ElectronicInvoiceCR, TableItem, TenantInfo } from '../types';
 import { resolveRestaurantCabys, isValidCabys } from './cabysService';
 import { getStoredTenantId, getTenantItem } from './tenantStorage';
+import {
+  calculateHaciendaTotals,
+  HACIENDA_REFERENCE_DOCUMENT_TYPE_CODES,
+  isHaciendaReferenceDocumentType,
+  normalizeReceptorIdentificacion as normalizeReceptorId,
+  validateHaciendaReferenceCode,
+  validateReceptorIdentificacion
+} from './haciendaRules';
 
 /* ------------------------------------------------------------------ */
 /*  Utilidades de fecha / clave / consecutivo (Hacienda CR)           */
@@ -88,7 +96,7 @@ export function normalizeCedula(raw: string): string {
 
 /** Normaliza una identificación de receptor sin destruir letras válidas (DIMEX/NITE). */
 export function normalizeReceptorIdentificacion(raw: string): string {
-  return String(raw || '').trim().replace(/[^0-9A-Za-z]/g, '').toUpperCase();
+  return normalizeReceptorId(raw);
 }
 
 /**
@@ -162,17 +170,27 @@ export function validateInvoiceForHacienda(invoice: ElectronicInvoiceCR, tenant?
     if (!invoice.receptor?.nombre || invoice.receptor.nombre.trim().length < 3) {
       return 'Para Factura Electrónica (FE) se requiere el nombre o razón social del cliente (mínimo 3 caracteres).';
     }
+    const receptorTipo = invoice.receptor?.tipoIdentificacion?.split('-')[0] || '';
+    const receptorError = validateReceptorIdentificacion(recId, receptorTipo);
+    if (receptorError) return receptorError;
   }
 
   if ((invoice.tipoDocumento === 'NC' || invoice.tipoDocumento === 'ND') && !invoice.referencia?.clave) {
     return 'La nota de crédito o débito requiere la referencia del documento original (clave de 50 dígitos).';
   }
-  if (invoice.sustituyeClave || invoice.referencia?.codigo === '10') {
+  if (invoice.referencia) {
+    if (!isHaciendaReferenceDocumentType(invoice.referencia.tipoDoc)) {
+      return 'El tipo de documento de referencia no está soportado por la estructura Hacienda V4.4.';
+    }
+    const referenceError = validateHaciendaReferenceCode(invoice.referencia.codigo);
+    if (referenceError) return referenceError;
+  }
+  if (invoice.sustituyeClave || invoice.referencia?.codigo === '16') {
     if (!/^\d{50}$/.test(invoice.sustituyeClave || invoice.referencia?.clave || '')) {
       return 'El comprobante sustitutivo debe referenciar la clave de 50 dígitos del comprobante rechazado.';
     }
-    if (invoice.referencia?.codigo !== '10') {
-      return 'El comprobante sustitutivo debe usar el código de referencia 10 de comprobante rechazado por Hacienda.';
+    if (invoice.referencia?.codigo !== '16') {
+      return 'El comprobante sustitutivo debe usar el código de referencia 16 de comprobante electrónico rechazado.';
     }
   }
   if (tenant && !tenant.cedulaJuridica) return 'Falta la cédula del emisor.';
@@ -246,7 +264,21 @@ export function generateHaciendaXmlV44(invoice: ElectronicInvoiceCR, tenant: Ten
     ns = 'notaDebitoElectronica';
   }
 
-  const taxable = (invoice.iva13 + invoice.iva4 + invoice.iva2 + invoice.iva1) > 0;
+  const simplified = tenant.taxRegime === 'SIMPLIFIED';
+  const calculatedTaxes = calculateHaciendaTotals(invoice.items, {
+    simplified,
+    service10Amount: Number(invoice.servicio10) || 0
+  });
+  const reportedTaxes = Number(invoice.ivaTotal ?? (invoice.iva13 + invoice.iva4 + invoice.iva2 + invoice.iva1));
+  if (!Number.isFinite(reportedTaxes) || Math.abs(reportedTaxes - calculatedTaxes.taxTotal) > 0.01) {
+    throw new Error('El IVA reportado no coincide con las tasas configuradas en las líneas del comprobante.');
+  }
+  if (Number.isFinite(Number(invoice.subtotal)) && Math.abs(Number(invoice.subtotal) - calculatedTaxes.subtotal) > 0.01) {
+    throw new Error('El subtotal reportado no coincide con las líneas del comprobante.');
+  }
+  if (Number.isFinite(Number(invoice.totalComprobante)) && Math.abs(Number(invoice.totalComprobante) - calculatedTaxes.total) > 0.01) {
+    throw new Error('El total reportado no coincide con subtotal, IVA y otros cargos calculados.');
+  }
 
   let totServGrav = 0, totServExe = 0, totMercGrav = 0, totMercExe = 0, totImp = 0;
   const desglose: Record<string, number> = {};
@@ -259,9 +291,10 @@ export function generateHaciendaXmlV44(invoice: ElectronicInvoiceCR, tenant: Ten
       item.cabysCode = cabys;
     }
 
-    const rate = taxable ? (item.taxRate || 0) : 0;
-    const monto = r5(item.price * item.quantity);
-    const impuesto = r5(monto * rate);
+    const calculatedLine = calculatedTaxes.lines[index];
+    const rate = calculatedLine?.rate || 0;
+    const monto = calculatedLine?.base ?? r5(item.price * item.quantity);
+    const impuesto = calculatedLine?.tax ?? r5(monto * rate);
     // Catálogo oficial CABYS (BCCR/Hacienda): 0 a 4 = Mercancías (Bienes), 5 a 9 = Servicios
     const firstDigit = parseInt(cabys.charAt(0), 10);
     const isService = !isNaN(firstDigit) && firstDigit >= 5;
@@ -412,7 +445,7 @@ export function generateHaciendaXmlV44(invoice: ElectronicInvoiceCR, tenant: Ten
   // Información de referencia en formato oficial v4.4 (<TipoDocIR>, <FechaEmisionIR>)
   let referenciaXml = '';
   if (invoice.referencia) {
-    const refTipoDoc = invoice.referencia.tipoDoc === 'FE' ? '01' : (invoice.referencia.tipoDoc === 'TE' ? '04' : '01');
+    const refTipoDoc = HACIENDA_REFERENCE_DOCUMENT_TYPE_CODES[invoice.referencia.tipoDoc];
     const refDate = invoice.referencia.fechaEmision ? new Date(invoice.referencia.fechaEmision) : new Date();
     const refFechaIso = formatHaciendaDate(isNaN(refDate.getTime()) ? new Date() : refDate);
     referenciaXml = `

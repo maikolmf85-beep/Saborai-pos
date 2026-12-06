@@ -456,6 +456,10 @@ class CashShiftService {
       return; // No active shift to accumulate
     }
 
+    const shiftWithInvoiceRefs = shift as CashShift & { processedInvoiceReferences?: string[] };
+    const paymentReference = params.reference;
+    if (paymentReference && shiftWithInvoiceRefs.processedInvoiceReferences?.includes(paymentReference)) return;
+
     const s = shift.systemSummary;
     const cash = params.cashAmount || 0;
     const card = params.cardAmount || 0;
@@ -472,6 +476,12 @@ class CashShiftService {
     s.totalTax += tax;
     s.serviceTax10 += serv10;
     s.invoicesCount += 1;
+    if (paymentReference) {
+      shiftWithInvoiceRefs.processedInvoiceReferences = [
+        ...(shiftWithInvoiceRefs.processedInvoiceReferences || []),
+        paymentReference
+      ].slice(-500);
+    }
 
     // Recalculate expected cash in drawer
     s.expectedCashInDrawer = shift.initialCashFloat + s.cashSales + s.totalInflows - s.totalOutflows;

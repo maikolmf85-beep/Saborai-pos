@@ -22,6 +22,7 @@ import { TenantInfo, HaciendaConfig, ElectronicInvoiceCR } from '../types';
 import { haciendaService } from '../services/haciendaService';
 import { generateHaciendaXmlV44, downloadXmlFile, buildClaveYConsecutivo, normalizeCedula } from '../services/haciendaXml';
 import { getTenantItem } from '../services/tenantStorage';
+import { isValidP12Pin } from '../services/haciendaRules';
 
 interface HaciendaSettingsProps {
   tenant: TenantInfo;
@@ -115,7 +116,7 @@ export const HaciendaSettings: React.FC<HaciendaSettingsProps> = ({ tenant, onUp
       environment,
       atvUsername: atvUsername.trim(),
       atvPassword: atvPassword.trim(),
-      pinP12: pinP12.trim(),
+      pinP12,
       p12FileName,
       p12Base64,
       cedulaEmisor: cedulaEmisor.trim(),
@@ -228,6 +229,11 @@ export const HaciendaSettings: React.FC<HaciendaSettingsProps> = ({ tenant, onUp
       return;
     }
 
+    if (p12Base64 && !isValidP12Pin(pinP12)) {
+      alert('El PIN del archivo .p12 debe contener exactamente 4 o 14 dígitos. Se conserva tal cual, sin espacios ni cambios.');
+      return;
+    }
+
     setIsTesting(true);
     setTestResult(null);
 
@@ -235,7 +241,7 @@ export const HaciendaSettings: React.FC<HaciendaSettingsProps> = ({ tenant, onUp
       environment,
       atvUsername: trimmedUser,
       atvPassword: trimmedPass,
-      pinP12: pinP12.trim(),
+      pinP12,
       p12FileName,
       p12Base64,
       tipoIdentificacion,
@@ -363,7 +369,7 @@ export const HaciendaSettings: React.FC<HaciendaSettingsProps> = ({ tenant, onUp
             const hasAct = /^\d{6}$/.test(codigoActividad.trim());
             const hasUbi = !!(provincia && canton && distrito);
             const hasCred = !!(atvUsername.trim() && atvPassword.trim());
-            const hasCert = !!(p12Base64 && pinP12.trim());
+            const hasCert = !!(p12Base64 && pinP12);
             const hasTerm = !!(sucursal && terminal);
 
             const checks = [
@@ -819,15 +825,18 @@ export const HaciendaSettings: React.FC<HaciendaSettingsProps> = ({ tenant, onUp
 
               {/* PIN de la llave */}
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-stone-700">PIN de 4 dígitos del Certificado</label>
+                <label className="text-xs font-semibold text-stone-700">PIN del certificado (4 o 14 dígitos)</label>
                 <div className="relative">
                   <input
                     type={showPin ? 'text' : 'password'}
-                    maxLength={8}
+                    inputMode="numeric"
+                    maxLength={14}
                     value={pinP12}
                     onChange={(e) => {
-                      setPinP12(e.target.value);
-                      setIsValidated(false);
+                      if (/^\d*$/.test(e.target.value)) {
+                        setPinP12(e.target.value);
+                        setIsValidated(false);
+                      }
                     }}
                     onBlur={() => persistConfig()}
                     placeholder="1234"
@@ -841,6 +850,9 @@ export const HaciendaSettings: React.FC<HaciendaSettingsProps> = ({ tenant, onUp
                     {showPin ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
                 </div>
+                {pinP12 && !isValidP12Pin(pinP12) && (
+                  <p className="text-[11px] text-rose-600">El PIN debe contener exactamente 4 o 14 dígitos.</p>
+                )}
                 <span className="text-[11px] text-stone-400">PIN de 4 dígitos definido al descargar la llave en ATV.</span>
               </div>
             </div>

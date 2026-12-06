@@ -11,6 +11,7 @@ export interface InventoryMovement {
   productName: string;
   quantity: number;
   details: string;
+  reference?: string;
 }
 
 export interface StockPrediction {
@@ -98,10 +99,14 @@ export class InventoryService {
    */
   public deductItemsStock(
     items: Array<{ name: string; quantity: number }>,
-    movementType: InventoryMovement['type'] | string = 'SALE_DEDUCTION'
+    movementType: InventoryMovement['type'] | string = 'SALE_DEDUCTION',
+    reference?: string
   ): { updatedMenu: MenuItem[]; depletedItems: string[] } {
     const menu = this.getMenu();
     if (menu.length === 0 || items.length === 0) {
+      return { updatedMenu: menu, depletedItems: [] };
+    }
+    if (reference && this.getMovements().some(movement => movement.reference === reference)) {
       return { updatedMenu: menu, depletedItems: [] };
     }
 
@@ -147,6 +152,7 @@ export class InventoryService {
           type: normalizedType,
           productName: prod.name,
           quantity: matchQty,
+          reference,
           details: `Descuento de ${totalDeduction} ${ing.unit} de "${ing.name}" (Stock restante: ${newStock})`
         });
 

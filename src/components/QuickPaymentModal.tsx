@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   CreditCard, 
   Banknote, 
@@ -19,6 +19,7 @@ import { haciendaService } from '../services/haciendaService';
 import { inventoryService } from '../services/inventoryService';
 import { printerService } from '../services/printerService';
 import { getTenantItem } from '../services/tenantStorage';
+import { buildInvoiceEffectOperationId, calculateHaciendaTotals } from '../services/haciendaRules';
 import { localDB } from '../services/db';
 import { PosNotification } from './NotificationToast';
 
@@ -71,6 +72,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
 
   // Status states
   const [isProcessing, setIsProcessing] = useState(false);
+  const processingLockRef = useRef(false);
   const [isFinalizing, setIsFinalizing] = useState(false);
   const [finalizeError, setFinalizeError] = useState('');
   const [showReceiptView, setShowReceiptView] = useState(false);
@@ -84,10 +86,19 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
     : rawItems.filter(i => (i.subAccountId || 1) === subAccountId);
 
   const isSimplified = tenant.taxRegime === 'SIMPLIFIED';
-  const subtotal = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-  const iva13 = isSimplified ? 0 : Math.round(subtotal * 0.13);
-  const servicio10 = Math.round(subtotal * 0.10);
-  const total = Math.round(subtotal + iva13 + servicio10);
+  const subtotalBeforeTax = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+  const calculatedTaxes = calculateHaciendaTotals(items, {
+    simplified: isSimplified,
+    service10Amount: Math.round(subtotalBeforeTax * 0.10)
+  });
+  const subtotal = calculatedTaxes.subtotal;
+  const ivaTotal = calculatedTaxes.taxTotal;
+  const iva13 = calculatedTaxes.taxByRate['0.13'] || 0;
+  const iva4 = calculatedTaxes.taxByRate['0.04'] || 0;
+  const iva2 = calculatedTaxes.taxByRate['0.02'] || 0;
+  const iva1 = calculatedTaxes.taxByRate['0.01'] || 0;
+  const servicio10 = calculatedTaxes.service10;
+  const total = Math.round(calculatedTaxes.total);
 
   // Opción de emitir a Hacienda (DGT) o solo ticket interno de caja
   const [emitToHacienda, setEmitToHacienda] = useState<boolean>(() => {
@@ -120,6 +131,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
       setMixedSinpe(0);
       setShowReceiptView(false);
       setIsProcessing(false);
+      processingLockRef.current = false;
       setGeneratedXml('');
 
       if (isSimplified) {
@@ -201,8 +213,9 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
     }
   };
 
-  const handleProcessPayment = (e: React.FormEvent) => {
+  const handleProcessPayment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (processingLockRef.current || isProcessing) return;
     if (!canSubmit()) return;
 
     const isOffline = !localDB.isOnline();
@@ -230,6 +243,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
       return;
     }
 
+    processingLockRef.current = true;
     setIsProcessing(true);
 
     const emissionDate = new Date();
@@ -243,12 +257,32 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
     } catch {}
     const effectiveCedula = savedLocalHc?.cedulaEmisor || tenant.haciendaConfig?.cedulaEmisor || tenant.cedulaJuridica;
 
+    let reservedNumber: number;
+    if (emitToHacienda && !isSimplified) {
+      try {
+        reservedNumber = await haciendaService.reserveConsecutiveNumber(branchCode, terminalCode, docType);
+      } catch (error) {
+        processingLockRef.current = false;
+        setIsProcessing(false);
+        onNotify?.({
+          id: `quick_sequence_${Date.now()}`,
+          type: 'HACIENDA_UPDATE',
+          title: 'No se pudo reservar el consecutivo',
+          message: error instanceof Error ? error.message : 'No se inicia el cobro sin un consecutivo seguro.',
+          timestamp: new Date()
+        });
+        return;
+      }
+    } else {
+      reservedNumber = reserveConsecutivoNumber(branchCode, terminalCode, docType);
+    }
+
     const { clave: generatedClave, consecutivo: generatedConsecutivo } = buildClaveYConsecutivo({
       cedula: effectiveCedula,
       branchCode,
       terminalCode,
       tipo: docType,
-      numero: reserveConsecutivoNumber(branchCode, terminalCode, docType),
+      numero: reservedNumber,
       fecha: emissionDate
     });
     setClave50Digitos(generatedClave);
@@ -278,7 +312,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         cardAmount: cardAmt,
         sinpeAmount: sinpeAmt,
         subtotal,
-        tax: iva13,
+        tax: ivaTotal,
         service10: servicio10,
         registerId: currentRegister.id,
         tenantId: tenant.id,
@@ -320,9 +354,10 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
       items,
       subtotal,
       iva13,
-      iva4: 0,
-      iva2: 0,
-      iva1: 0,
+      iva4,
+      iva2,
+      iva1,
+      ivaTotal,
       servicio10,
       totalComprobante: total,
       estadoHacienda: 'PROCESANDO',
@@ -354,7 +389,8 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
       'UPDATE_TABLE',
       table,
       `Mesa ${table.name}: preparar orden antes de registrar el pago`,
-      tenant.id
+      tenant.id,
+      buildInvoiceEffectOperationId(tenant.id, generatedClave, 'UPDATE_TABLE')
     ).then(() => localDB.enqueueOfflineAction(
       'PAYMENT',
       {
@@ -366,7 +402,8 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         occurredAt: emissionDate.toISOString()
       },
       `Pago pendiente de confirmación para ${table.name || 'Mesa'}`,
-      tenant.id
+      tenant.id,
+      buildInvoiceEffectOperationId(tenant.id, generatedClave, 'PAYMENT')
     )).then(() => localDB.enqueueOfflineAction(
       'DEDUCT_INVENTORY',
       {
@@ -375,7 +412,8 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         occurredAt: emissionDate.toISOString()
       },
       `Inventario pendiente de descuento para ${table.name || 'Mesa'}`,
-      tenant.id
+      tenant.id,
+      buildInvoiceEffectOperationId(tenant.id, generatedClave, 'DEDUCT_INVENTORY')
     )).then(() => shouldQueueInvoice
       ? localDB.enqueueOfflineAction(
           'EMIT_INVOICE',
@@ -390,7 +428,8 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
             occurredAt: emissionDate.toISOString()
           },
           `Comprobante pendiente para ${table.name || 'Mesa'}`,
-          tenant.id
+          tenant.id,
+          buildInvoiceEffectOperationId(tenant.id, generatedClave, 'EMIT_INVOICE')
         )
       : Promise.resolve()
     ).then(() => localDB.syncAllPending(tenant.id));
@@ -445,6 +484,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
 
     setTimeout(() => {
       setIsProcessing(false);
+      processingLockRef.current = false;
       setShowReceiptView(true);
 
       // Trigger automatic print
@@ -593,10 +633,20 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
                   <span>₡{subtotal.toLocaleString()}</span>
                 </div>
                 {!isSimplified ? (
-                  <div className="flex justify-between">
-                    <span>IVA 13%:</span>
-                    <span>₡{iva13.toLocaleString()}</span>
-                  </div>
+                  <>
+                    {Object.entries(calculatedTaxes.taxByRate)
+                      .filter(([rate, amount]) => Number(rate) > 0 && amount > 0)
+                      .map(([rate, amount]) => (
+                        <div key={rate} className="flex justify-between">
+                          <span>IVA {(Number(rate) * 100).toLocaleString('es-CR')}%:</span>
+                          <span>₡{amount.toLocaleString()}</span>
+                        </div>
+                      ))}
+                    <div className="flex justify-between font-semibold">
+                      <span>IVA TOTAL:</span>
+                      <span>₡{ivaTotal.toLocaleString()}</span>
+                    </div>
+                  </>
                 ) : (
                   <div className="flex justify-between text-[9px] text-stone-600">
                     <span>IVA (0%):</span>
@@ -720,7 +770,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
                 <span className="text-[10px] uppercase font-bold text-[#a9b994] block">
                   {isSimplified 
                     ? 'Total de la Cuenta (Régimen Simplificado • 10% Serv Ley 4946):' 
-                    : 'Total de la Cuenta (con IVA 13% + 10% Serv):'}
+                    : 'Total de la Cuenta (IVA por tasa + 10% servicio):'}
                 </span>
                 <span className="text-2xl sm:text-3xl font-black tracking-tight">
                   ₡{total.toLocaleString()}
