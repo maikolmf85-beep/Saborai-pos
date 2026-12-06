@@ -1,5 +1,18 @@
-import { PrinterConfig, PrinterRole, PrintReceiptData, PrintResult } from '../types/printer';
-import { getTenantItem, setTenantItem } from './tenantStorage';
+import type { PrinterConfig, PrinterRole, PrintReceiptData, PrintResult } from '../types/printer';
+import { getTenantItem, setTenantItem, tenantStorageKey } from './tenantStorage';
+import {
+  acknowledgePendingOrderPrintBatch,
+  createEmptyOrderPrintProgress,
+  initializeDestinationProgress,
+  InFlightPrintDeduplicator,
+  orderPrintDestinationKey,
+  planIncrementalOrderPrintBatch,
+  withPendingOrderPrintBatch,
+  type OrderPrintLine,
+  type OrderPrintProgress,
+  type OrderPrintStation,
+  type PendingOrderPrintBatch
+} from './orderPrintProgress';
 
 const PRINTERS_STORAGE_KEY = 'printers_config_v2';
 const DEFAULT_PRINT_RELAY_URL = 'http://127.0.0.1:8080/print';
@@ -178,7 +191,7 @@ export class PrinterService {
   // Conexiones activas WebBluetooth
   private bluetoothDeviceCache: Map<string, BluetoothDevice> = new Map();
   // Deduplicación de solicitudes concurrentes por impresora y trabajo lógico.
-  private inFlightPrints: Map<string, Promise<PrintResult>> = new Map();
+  private readonly printExecutor = new InFlightPrintDeduplicator<PrintResult>();
 
   constructor() {
     this.printers = [];
@@ -456,17 +469,7 @@ export class PrinterService {
     const printJobId = receiptData.printJobId || this.createPrintJobId();
     const printData = { ...receiptData, printJobId };
     const requestKey = `${printer.id}:${printJobId}`;
-    const inFlight = this.inFlightPrints.get(requestKey);
-    if (inFlight) return inFlight;
-
-    const request = this.printToConfigInternal(printer, printData);
-    this.inFlightPrints.set(requestKey, request);
-    void request.finally(() => {
-      if (this.inFlightPrints.get(requestKey) === request) {
-        this.inFlightPrints.delete(requestKey);
-      }
-    }).catch(() => {});
-    return request;
+    return this.printExecutor.run(requestKey, () => this.printToConfigInternal(printer, printData));
   }
 
   private async printToConfigInternal(printer: PrinterConfig, receiptData: PrintReceiptData): Promise<PrintResult> {
@@ -944,45 +947,193 @@ export class PrinterService {
     return { success: anySuccess };
   }
 
-  /**
-   * Envío térmico formateado de comanda a Cocina y Bar
-   */
+  private readOrderPrintProgress(): OrderPrintProgress | null {
+    if (!this.tenantId || typeof window === 'undefined') return null;
+    const key = tenantStorageKey('order_print_progress', this.tenantId);
+    if (!key) return null;
+    try {
+      const raw = window.localStorage.getItem(key);
+      if (!raw) return createEmptyOrderPrintProgress();
+      const progress = JSON.parse(raw) as OrderPrintProgress;
+      if (progress.version !== 1 || !progress.destinations || typeof progress.destinations !== 'object') return null;
+      return progress;
+    } catch {
+      return null;
+    }
+  }
+
+  private persistOrderPrintProgress(progress: OrderPrintProgress): boolean {
+    if (!this.tenantId || typeof window === 'undefined') return false;
+    const key = tenantStorageKey('order_print_progress', this.tenantId);
+    if (!key) return false;
+    try {
+      const serialized = JSON.stringify(progress);
+      window.localStorage.setItem(key, serialized);
+      if (window.localStorage.getItem(key) !== serialized) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private getOrderPrintTargets(role: PrinterRole): PrinterConfig[] {
+    const assigned = this.getPrintersByRole(role);
+    if (assigned.length > 0) return assigned;
+    const fallback = this.printers.find(printer => printer.enabled);
+    return fallback ? [fallback] : [];
+  }
+
+  private async printPendingToDestination(order: {
+    orderKey: string;
+    orderNumber: string;
+    tableName: string;
+    server: string;
+    date?: string;
+  }, station: OrderPrintStation, printer: PrinterConfig, lines: OrderPrintLine[]): Promise<PrintResult[]> {
+    const destinationKey = orderPrintDestinationKey(order.orderKey, station, printer.id);
+    let progress = this.readOrderPrintProgress();
+    if (!progress) {
+      return [{ success: false, printerId: printer.id, deliveryStatus: 'failed', error: 'No se pudo leer el control local de impresión; no se envió la comanda para evitar perder el estado.' }];
+    }
+
+    const initialized = initializeDestinationProgress(progress, destinationKey, lines);
+    if (initialized !== progress) {
+      if (!this.persistOrderPrintProgress(initialized)) {
+        return [{ success: false, printerId: printer.id, deliveryStatus: 'failed', error: 'No se pudo guardar el control local de impresión; no se envió la comanda.' }];
+      }
+      progress = initialized;
+    }
+
+    const results: PrintResult[] = [];
+    while (true) {
+      const destination = progress.destinations[destinationKey];
+      let pendingBatch: PendingOrderPrintBatch | undefined = destination?.pendingBatch;
+
+      if (!pendingBatch) {
+        const planned = planIncrementalOrderPrintBatch(order.orderKey, station, printer.id, lines, destination);
+        if (!planned) break;
+        pendingBatch = {
+          printJobId: planned.printJobId,
+          snapshots: planned.snapshots,
+          receipt: {
+            title: station === 'bar' ? '*** COMANDA BAR ***' : '*** COMANDA COCINA ***',
+            orderNumber: order.orderNumber,
+            tableName: order.tableName,
+            waiterName: order.server,
+            date: order.date || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            items: planned.items
+          }
+        };
+        const queued = withPendingOrderPrintBatch(progress, destinationKey, pendingBatch);
+        if (queued === progress || !this.persistOrderPrintProgress(queued)) {
+          results.push({ success: false, printerId: printer.id, deliveryStatus: 'failed', error: 'No se pudo guardar la comanda pendiente; no se envió para poder reintentarla sin cambiar de trabajo.' });
+          break;
+        }
+        progress = queued;
+      }
+
+      const result = await this.printToConfig(printer, { ...pendingBatch.receipt, printJobId: pendingBatch.printJobId });
+      if (!result.success) {
+        results.push(result);
+        break;
+      }
+
+      const latest = this.readOrderPrintProgress();
+      if (!latest) {
+        results.push({ ...result, warning: 'El relay aceptó el trabajo, pero no se pudo actualizar el control local. El mismo trabajo quedará pendiente para reintento.' });
+        break;
+      }
+      const acknowledged = acknowledgePendingOrderPrintBatch(latest, destinationKey, pendingBatch);
+      if (!this.persistOrderPrintProgress(acknowledged)) {
+        results.push({ ...result, warning: 'El relay aceptó el trabajo, pero no se pudo guardar la confirmación local. Se conservará la misma clave para evitar crear un trabajo nuevo al reintentar.' });
+        break;
+      }
+      results.push(result);
+      progress = acknowledged;
+    }
+
+    return results;
+  }
+
+  /** Sends only unacknowledged quantity deltas, with a persistent per-order/per-printer checkpoint. */
+  public async printPendingKitchenBarOrder(order: {
+    tableId: string;
+    orderNumber: string;
+    tableName: string;
+    server: string;
+    date?: string;
+    items: OrderPrintLine[];
+  }): Promise<PrintResult[]> {
+    const kitchenItems = order.items.filter(item => item.station === 'Cocina' || item.category === 'Cocina' || (!item.station && item.category !== 'Bar'));
+    const barItems = order.items.filter(item => item.station === 'Bar' || item.category === 'Bar');
+    const orderKey = `${order.tableId}:${order.orderNumber}`;
+    const results: PrintResult[] = [];
+
+    for (const [station, role, items] of [
+      ['cocina', 'cocina', kitchenItems],
+      ['bar', 'bar', barItems]
+    ] as const) {
+      if (items.length === 0) continue;
+      const targets = this.getOrderPrintTargets(role);
+      if (targets.length === 0) {
+        results.push({ success: false, deliveryStatus: 'failed', error: `No hay impresoras habilitadas para ${role === 'bar' ? 'Bar' : 'Cocina'}.` });
+        continue;
+      }
+      for (const printer of targets) {
+        const targetResults = await this.printPendingToDestination({
+          orderKey,
+          orderNumber: order.orderNumber,
+          tableName: order.tableName,
+          server: order.server,
+          date: order.date
+        }, station, printer, items);
+        results.push(...targetResults);
+      }
+    }
+
+    return results;
+  }
+
+  /** Manual full reprint; it intentionally bypasses incremental checkpoints. */
   public async printKitchenBarOrder(order: {
     printJobId?: string;
     orderNumber: string;
     tableName: string;
     server: string;
     date?: string;
-    items: Array<{ name: string; quantity: number; notes?: string; modifiers?: string[]; station?: string; category?: string }>;
-  }): Promise<void> {
-    const kitchenItems = order.items.filter(i => i.station === 'Cocina' || i.category === 'Cocina' || (!i.station && i.category !== 'Bar'));
-    const barItems = order.items.filter(i => i.station === 'Bar' || i.category === 'Bar');
+    items: OrderPrintLine[];
+  }): Promise<PrintResult[]> {
+    const kitchenItems = order.items.filter(item => item.station === 'Cocina' || item.category === 'Cocina' || (!item.station && item.category !== 'Bar'));
+    const barItems = order.items.filter(item => item.station === 'Bar' || item.category === 'Bar');
     const nowTime = order.date || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const printJobId = order.printJobId || this.createPrintJobId();
+    const results: PrintResult[] = [];
 
     if (kitchenItems.length > 0) {
-      await this.printToRole('cocina', {
-        title: '*** COMANDA COCINA ***',
-        printJobId: `${printJobId}:cocina`,
+      results.push(...await this.printToRole('cocina', {
+        title: '*** REIMPRESIÓN COMPLETA - COCINA ***',
+        printJobId: `${printJobId}:manual:cocina`,
         orderNumber: order.orderNumber,
         tableName: order.tableName,
         waiterName: order.server,
         date: nowTime,
         items: kitchenItems
-      }).catch(err => console.warn('Error imprimiendo comanda de cocina:', err));
+      }));
     }
 
     if (barItems.length > 0) {
-      await this.printToRole('bar', {
-        title: '*** COMANDA BAR ***',
-        printJobId: `${printJobId}:bar`,
+      results.push(...await this.printToRole('bar', {
+        title: '*** REIMPRESIÓN COMPLETA - BAR ***',
+        printJobId: `${printJobId}:manual:bar`,
         orderNumber: order.orderNumber,
         tableName: order.tableName,
         waiterName: order.server,
         date: nowTime,
         items: barItems
-      }).catch(err => console.warn('Error imprimiendo comanda de bar:', err));
+      }));
     }
+
+    return results;
   }
 }
 

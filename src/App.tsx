@@ -938,7 +938,7 @@ export function App() {
         }
       };
       setSelectedTableForOrder(updatedTable);
-      handleSaveOrder(updatedTable);
+      await handleSaveOrder(updatedTable);
     }
 
     addNotification({
@@ -1501,8 +1501,24 @@ export function App() {
     void localDB.enqueueOfflineAction('EMIT_INVOICE', invoicePayload, 'Factura guardada sin conexión', tenant.id);
   };
 
-  const handleSaveOrder = (updatedTable: Table) => {
-    if (!updatedTable) return;
+  const handleSaveOrder = async (tableToSave: Table): Promise<void> => {
+    if (!tableToSave) return;
+    const existingItemIds = new Set(
+      tables.find(existingTable => existingTable.id === tableToSave.id)?.activeOrder?.items.map(item => item.id) || []
+    );
+    const updatedTable: Table = {
+      ...tableToSave,
+      activeOrder: tableToSave.activeOrder
+        ? {
+            ...tableToSave.activeOrder,
+            items: tableToSave.activeOrder.items.map(item => ({
+              ...item,
+              printTrackingStarted: item.printTrackingStarted || !existingItemIds.has(item.id),
+              selectedModifiers: item.selectedModifiers?.map(modifier => ({ ...modifier }))
+            }))
+          }
+        : undefined
+    };
 
     // 1. Process new items for KDS
     if (updatedTable.activeOrder && Array.isArray(updatedTable.activeOrder.items)) {
@@ -1600,14 +1616,14 @@ export function App() {
     }
 
     // Save locally in IndexedDB
-    localDB.saveItem('tables', updatedTable);
+    await localDB.saveItem('tables', updatedTable);
 
     const orderDescription = `Comanda actualizada en ${updatedTable.name || 'Mesa'} (${updatedTable.activeOrder?.orderNumber || 'pedido'})`;
     if (localDB.isOnline()) {
       void posCloudService.syncOperation('UPDATE_TABLE', updatedTable as unknown as Record<string, unknown>, tenant.id)
         .catch(() => localDB.enqueueOfflineAction('UPDATE_TABLE', updatedTable, orderDescription, tenant.id));
     } else {
-      void localDB.enqueueOfflineAction('UPDATE_TABLE', updatedTable, orderDescription, tenant.id);
+      await localDB.enqueueOfflineAction('UPDATE_TABLE', updatedTable, orderDescription, tenant.id);
     }
   };
 
@@ -2233,7 +2249,15 @@ export function App() {
                       }
                     ]
                  };
-                 handleSaveOrder({ ...selectedTableForOrder, status: 'OCCUPIED', activeOrder: newOrder });
+                 void handleSaveOrder({ ...selectedTableForOrder, status: 'OCCUPIED', activeOrder: newOrder }).catch(error => {
+                   addNotification({
+                     id: `nysa_order_save_error_${Date.now()}`,
+                     type: 'HACIENDA_UPDATE',
+                     title: 'No se guardó el cambio de comanda',
+                     message: error instanceof Error ? error.message : 'Intenta nuevamente.',
+                     timestamp: new Date()
+                   });
+                 });
                  addNotification({
                    id: `nysa_${Date.now()}`,
                    type: 'ORDER_READY',

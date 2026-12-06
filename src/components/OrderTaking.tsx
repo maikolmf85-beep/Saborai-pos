@@ -15,6 +15,7 @@ import {
   Wallet, 
   ArrowRightLeft, 
   ReceiptText,
+  Printer,
   X,
   Mic,
   MicOff
@@ -23,6 +24,7 @@ import { QuickPaymentModal } from './QuickPaymentModal';
 import { soundService } from '../services/soundEffects';
 import { PosNotification } from './NotificationToast';
 import { printerService } from '../services/printerService';
+import { runBeforeOrderExit } from '../services/orderPrintProgress';
 import { inventoryService } from '../services/inventoryService';
 import { getConfiguredOrRecommendedModifiers } from '../services/modifierRecommendationService';
 
@@ -30,7 +32,7 @@ interface OrderTakingProps {
   table: Table;
   tenant: TenantInfo;
   menuItems: MenuItem[];
-  onSaveOrder: (updatedTable: Table) => void;
+  onSaveOrder: (updatedTable: Table) => void | Promise<void>;
   onBackToTables: () => void;
   onDirectInvoice?: (table: Table) => void;
   onNotify?: (notif: PosNotification) => void;
@@ -94,6 +96,11 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [paymentTargetDiner, setPaymentTargetDiner] = useState<{ id: number | 'ALL'; name?: string }>({ id: 'ALL' });
   const [orderSentBanner, setOrderSentBanner] = useState(false);
+  const [isSendingOrder, setIsSendingOrder] = useState(false);
+  const [isReprintingOrder, setIsReprintingOrder] = useState(false);
+  const orderPrintLockRef = useRef(false);
+  const manualReprintLockRef = useRef(false);
+  const generatedOrderNumberRef = useRef<string | null>(null);
   const [confirmClearOrder, setConfirmClearOrder] = useState(false);
 
   // Modifiers state
@@ -103,6 +110,11 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
   const [activeSubcategory, setActiveSubcategory] = useState<string>('Todas');
   const [isListeningVoice, setIsListeningVoice] = useState(false);
   const voiceRecognitionRef = useRef<any>(null);
+  const legacyPrintLineIdsRef = useRef(new Set(
+    (table?.activeOrder?.items || [])
+      .filter(item => item.kdsStatus && !item.printTrackingStarted)
+      .map(item => item.id)
+  ));
 
   const stockPredictions = inventoryService.getStockPredictions(menuItems);
   const stockPredictionsMap = new Map(stockPredictions.map(p => [p.itemId, p]));
@@ -437,71 +449,191 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
     setTransferringItem(null);
   };
 
-  const handleSaveAndNotifyKitchen = () => {
-    const updatedTable: Table = {
-      ...table,
-      status: 'OCCUPIED',
-      activeOrder: {
-        ...(table?.activeOrder || {}),
-        orderNumber: table?.activeOrder?.orderNumber || `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
-        server: assignedServerName,
-        openedAt: table?.activeOrder?.openedAt || 'Ahora',
-        subAccounts,
-        items: currentOrderItems
+  const cloneCurrentOrderItems = (): TableItem[] => currentOrderItems.map(item => ({
+    ...item,
+    selectedModifiers: item.selectedModifiers?.map(modifier => ({ ...modifier }))
+  }));
+
+  const getOrderNumber = (): string => {
+    const existing = table?.activeOrder?.orderNumber;
+    if (existing) return existing;
+    if (!generatedOrderNumberRef.current) {
+      generatedOrderNumberRef.current = `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
+    }
+    return generatedOrderNumberRef.current;
+  };
+
+  const buildUpdatedTable = (items: TableItem[]): Table => ({
+    ...table,
+    status: 'OCCUPIED',
+    activeOrder: {
+      ...(table?.activeOrder || {}),
+      orderNumber: getOrderNumber(),
+      server: assignedServerName,
+      openedAt: table?.activeOrder?.openedAt || 'Ahora',
+      subAccounts,
+      items: items.map(item => ({ ...item, selectedModifiers: item.selectedModifiers?.map(modifier => ({ ...modifier })) }))
+    }
+  });
+
+  const printOrderPayload = (items: TableItem[], orderNumber: string) => ({
+    tableId: table.id,
+    tableName: table.name,
+    orderNumber,
+    server: assignedServerName,
+    items: items.map(item => {
+      const printLine = {
+        id: item.id,
+        name: item.name,
+        quantity: item.quantity,
+        notes: item.notes,
+        modifiers: item.selectedModifiers?.map(modifier => modifier.choiceName),
+        category: item.category,
+        kdsStatus: item.kdsStatus
+      };
+      return {
+        ...printLine,
+        legacyBaseline: Boolean(item.kdsStatus && legacyPrintLineIdsRef.current.has(item.id))
+      };
+    })
+  });
+
+  const reportPrintResults = (results: import('../types/printer').PrintResult[], mode: 'incremental' | 'manual', notifyWhenEmpty = false, showSuccessBanner = true) => {
+    if (results.length === 0) {
+      if (notifyWhenEmpty) {
+        onNotify?.({
+          id: `print_no_change_${Date.now()}`,
+          type: 'ORDER_READY',
+          title: mode === 'manual' ? 'No hay productos para reimprimir' : 'Sin cambios para enviar',
+          message: mode === 'manual' ? 'La comanda no tiene productos.' : 'No se generó otra impresión porque no hay líneas ni cantidades nuevas.',
+          timestamp: new Date()
+        });
       }
-    };
-    onSaveOrder(updatedTable);
-
-    // Thermal printing (80mm/58mm) to kitchen and bar printers
-    try {
-      printerService.printKitchenBarOrder({
-        printJobId: `order_${updatedTable.activeOrder?.orderNumber || 'ORD-001'}_${Date.now()}`,
-        tableName: table.name,
-        orderNumber: updatedTable.activeOrder?.orderNumber || 'ORD-001',
-        server: assignedServerName,
-        items: currentOrderItems.map(i => ({
-          name: i.name,
-          quantity: i.quantity,
-          notes: i.notes,
-          modifiers: i.selectedModifiers?.map(m => m.choiceName),
-          category: i.category
-        }))
-      });
-    } catch (e) {
-      console.warn('Error al imprimir comanda térmica:', e);
+      return;
     }
 
-    // Play chime sound for kitchen & bar arrival
-    const hasBar = currentOrderItems.some(i => i.category === 'Bar');
-    const hasKitchen = currentOrderItems.some(i => i.category === 'Cocina' || !i.category);
-    
-    let stationName = '';
-    if (hasBar && hasKitchen) {
-      stationName = 'Bar y Cocina';
-    } else if (hasBar) {
-      stationName = 'Bar';
-    } else {
-      stationName = 'Cocina';
-    }
-
+    const accepted = results.filter(result => result.success);
+    const failed = results.filter(result => !result.success);
+    const warningText = results.map(result => result.warning).filter(Boolean).join(' ');
+    const details = failed.map(result => result.error).filter(Boolean).join(' ');
+    const hasBar = currentOrderItems.some(item => item.category === 'Bar');
+    const hasKitchen = currentOrderItems.some(item => item.category === 'Cocina' || !item.category);
+    const stationName = hasBar && hasKitchen ? 'Bar y Cocina' : hasBar ? 'Bar' : 'Cocina';
     const primaryStation = hasBar && !hasKitchen ? 'Bar' : 'Cocina';
-    soundService.playNewOrderSound(primaryStation);
 
-    if (onNotify) {
-      onNotify({
-        id: `notif_${Date.now()}_${Math.random()}`,
-        type: 'NEW_ORDER',
-        title: `Comanda enviada a ${stationName}`,
-        message: `${table.name}: ${currentOrderItems.length} producto(s) enviados.`,
-        station: primaryStation,
-        tableNumber: table.number,
-        server: updatedTable?.activeOrder?.server,
+    if (mode === 'incremental' && accepted.length > 0) {
+      soundService.playNewOrderSound(primaryStation);
+      if (failed.length === 0 && showSuccessBanner) {
+        setOrderSentBanner(true);
+        setTimeout(() => setOrderSentBanner(false), 2500);
+      }
+    }
+
+    onNotify?.({
+      id: `print_result_${Date.now()}_${Math.random()}`,
+      type: failed.length > 0 ? 'HACIENDA_UPDATE' : 'NEW_ORDER',
+      title: failed.length > 0
+        ? (accepted.length > 0 ? 'Envío parcial de comanda' : 'Impresión pendiente')
+        : (mode === 'manual' ? 'Reimpresión completa aceptada' : `Envío aceptado por ${stationName}`),
+      message: failed.length > 0
+        ? `${table.name}: ${accepted.length} destino(s) aceptaron el trabajo y ${failed.length} fallaron. Los trabajos fallidos siguen pendientes con la misma clave; vuelve a tocar «Enviar Comanda» para reintentarlos. ${details}`
+        : `${table.name}: el transporte aceptó ${accepted.length} trabajo(s).${warningText ? ` ${warningText}` : ' Verifica el ticket físico.'}`,
+      station: primaryStation,
+      tableNumber: table.number,
+      server: assignedServerName,
+      timestamp: new Date()
+    });
+  };
+
+  const handleSaveAndNotifyKitchen = async () => {
+    if (orderPrintLockRef.current) return;
+    orderPrintLockRef.current = true;
+    setIsSendingOrder(true);
+    setOrderSentBanner(false);
+    const printItems = cloneCurrentOrderItems();
+    const updatedTable = buildUpdatedTable(printItems);
+
+    try {
+      await onSaveOrder(updatedTable);
+      const results = await printerService.printPendingKitchenBarOrder(printOrderPayload(printItems, getOrderNumber()));
+      reportPrintResults(results, 'incremental', true);
+    } catch (error) {
+      onNotify?.({
+        id: `print_save_error_${Date.now()}`,
+        type: 'HACIENDA_UPDATE',
+        title: 'No se pudo enviar la comanda',
+        message: error instanceof Error ? error.message : 'No se confirmó el guardado o el envío. La comanda permanece abierta para reintentar.',
         timestamp: new Date()
       });
+    } finally {
+      orderPrintLockRef.current = false;
+      setIsSendingOrder(false);
     }
+  };
 
-    setOrderSentBanner(true);
-    setTimeout(() => setOrderSentBanner(false), 2000);
+  const handleLeaveOrder = async () => {
+    if (orderPrintLockRef.current) return;
+    orderPrintLockRef.current = true;
+    setIsSendingOrder(true);
+    const printItems = cloneCurrentOrderItems();
+    const updatedTable = buildUpdatedTable(printItems);
+
+    try {
+      await runBeforeOrderExit({
+        save: () => onSaveOrder(updatedTable),
+        dispatch: async () => {
+          const results = await printerService.printPendingKitchenBarOrder(printOrderPayload(printItems, getOrderNumber()));
+          reportPrintResults(results, 'incremental', false, false);
+          return results;
+        },
+        navigate: onBackToTables,
+        onDispatchError: error => onNotify?.({
+          id: `print_exit_error_${Date.now()}`,
+          type: 'HACIENDA_UPDATE',
+          title: 'La comanda quedó guardada; el relay no respondió',
+          message: `Los productos nuevos siguen pendientes y no se marcaron como enviados. Abre de nuevo la mesa y toca «Enviar Comanda» para reintentar. ${error instanceof Error ? error.message : ''}`,
+          timestamp: new Date()
+        })
+      });
+    } catch (error) {
+      onNotify?.({
+        id: `print_exit_save_error_${Date.now()}`,
+        type: 'HACIENDA_UPDATE',
+        title: 'No se pudo guardar la comanda',
+        message: 'No salí de la comanda para evitar perder los cambios. Revisa la conexión e intenta de nuevo.',
+        timestamp: new Date()
+      });
+    } finally {
+      orderPrintLockRef.current = false;
+      setIsSendingOrder(false);
+    }
+  };
+
+  const handleManualReprint = async () => {
+    if (manualReprintLockRef.current) return;
+    manualReprintLockRef.current = true;
+    setIsReprintingOrder(true);
+    try {
+      const printItems = cloneCurrentOrderItems();
+      const results = await printerService.printKitchenBarOrder({
+        tableName: table.name,
+        orderNumber: getOrderNumber(),
+        server: assignedServerName,
+        items: printOrderPayload(printItems, getOrderNumber()).items
+      });
+      reportPrintResults(results, 'manual', true);
+    } catch (error) {
+      onNotify?.({
+        id: `manual_print_error_${Date.now()}`,
+        type: 'HACIENDA_UPDATE',
+        title: 'No se pudo reimprimir',
+        message: error instanceof Error ? error.message : 'El trabajo de reimpresión no fue aceptado.',
+        timestamp: new Date()
+      });
+    } finally {
+      manualReprintLockRef.current = false;
+      setIsReprintingOrder(false);
+    }
   };
 
   const handleOpenPayment = (subAccountId: number | 'ALL', dinerName?: string) => {
@@ -509,7 +641,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
     setPaymentModalOpen(true);
   };
 
-  const handlePaymentComplete = (_method: string, _amount: number) => {
+  const handlePaymentComplete = async (_method: string, _amount: number) => {
     const isAll = paymentTargetDiner.id === 'ALL';
     const remainingItems = isAll ? [] : currentOrderItems.filter(i => i.subAccountId !== paymentTargetDiner.id);
 
@@ -519,7 +651,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
         status: 'AVAILABLE',
         activeOrder: undefined
       };
-      onSaveOrder(updatedTable);
+      await onSaveOrder(updatedTable);
       onBackToTables();
     } else {
       const updatedTable: Table = {
@@ -533,8 +665,8 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
           items: remainingItems
         }
       };
+      await onSaveOrder(updatedTable);
       setCurrentOrderItems(remainingItems);
-      onSaveOrder(updatedTable);
     }
   };
 
@@ -584,11 +716,12 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-stone-200">
         <div className="flex items-center gap-3">
           <button
-            onClick={onBackToTables}
-            className="flex items-center gap-1.5 px-3 py-2 bg-stone-100 hover:bg-stone-200 text-stone-700 rounded-xl text-xs font-bold transition-all border border-stone-200"
+            onClick={handleLeaveOrder}
+            disabled={isSendingOrder}
+            className="flex items-center gap-1.5 px-3 py-2 bg-stone-100 hover:bg-stone-200 disabled:opacity-60 text-stone-700 rounded-xl text-xs font-bold transition-all border border-stone-200"
           >
             <ChevronLeft className="w-4 h-4" />
-            <span>Volver a Mesas</span>
+            <span>{isSendingOrder ? 'Guardando comanda…' : 'Volver a Mesas'}</span>
           </button>
 
           <div>
@@ -710,7 +843,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
         <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-2xl text-xs font-bold flex items-center justify-between animate-in slide-in-from-top duration-200">
           <div className="flex items-center gap-2">
             <Check className="w-4 h-4 text-emerald-600" />
-            <span>Comanda actualizada y enviada con éxito a Cocina & Bar (KDS).</span>
+            <span>El transporte aceptó el envío. La confirmación física depende de la respuesta de la impresora.</span>
           </div>
         </div>
       )}
@@ -1157,11 +1290,11 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
               {/* Row 1 */}
               <button
                 onClick={handleSaveAndNotifyKitchen}
-                disabled={currentOrderItems.length === 0}
+                disabled={currentOrderItems.length === 0 || isSendingOrder}
                 className="w-full py-2 bg-stone-900 text-white hover:bg-stone-800 disabled:opacity-40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-xs"
               >
                 <Send className="w-3.5 h-3.5 text-[#a9b994]" />
-                <span>Enviar Comanda</span>
+                <span>{isSendingOrder ? 'Enviando…' : 'Enviar Comanda'}</span>
               </button>
 
               <button
@@ -1196,6 +1329,16 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
                 <div />
               )}
             </div>
+            <button
+              type="button"
+              onClick={handleManualReprint}
+              disabled={currentOrderItems.length === 0 || isReprintingOrder || isSendingOrder}
+              title="Imprime de nuevo la comanda completa; puede duplicar platos en cocina o bar."
+              className="w-full py-2 bg-white text-stone-700 hover:bg-stone-100 disabled:opacity-40 border border-stone-300 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5"
+            >
+              <Printer className="w-3.5 h-3.5 text-stone-500" />
+              <span>{isReprintingOrder ? 'Reimprimiendo…' : 'Reimprimir comanda completa'}</span>
+            </button>
           </div>
 
         </div>

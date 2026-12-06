@@ -31,12 +31,15 @@ export interface PrintReceiptData {
   waiterName?: string;
   date?: string;
   items: Array<{
+    id?: string;
     name: string;
     quantity: number;
     price?: number;
     subtotal?: number;
     notes?: string;
     modifiers?: string[];
+    station?: string;
+    category?: string;
   }>;
   subtotal?: number;
   serviceCharge?: number;

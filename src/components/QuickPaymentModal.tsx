@@ -29,7 +29,7 @@ interface QuickPaymentModalProps {
   tenant: TenantInfo;
   subAccountId?: number | 'ALL';
   dinerName?: string;
-  onPaymentComplete: (method: string, amount: number) => void;
+  onPaymentComplete: (method: string, amount: number) => void | Promise<void>;
   onNotify?: (notif: PosNotification) => void;
   staffList?: UserProfile[];
 }
@@ -71,6 +71,8 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
 
   // Status states
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isFinalizing, setIsFinalizing] = useState(false);
+  const [finalizeError, setFinalizeError] = useState('');
   const [showReceiptView, setShowReceiptView] = useState(false);
   const [clave50Digitos, setClave50Digitos] = useState('');
   const [generatedXml, setGeneratedXml] = useState('');
@@ -456,7 +458,8 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
     }, 700);
   };
 
-  const handleFinalizeAndClose = () => {
+  const handleFinalizeAndClose = async () => {
+    if (isFinalizing) return;
     let methodSummary = '';
     if (paymentMode === 'single') {
       methodSummary = singleMethod;
@@ -468,8 +471,24 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
       methodSummary = `Mixto (${parts.join(' + ')})`;
     }
 
-    onPaymentComplete(methodSummary, total);
-    onClose();
+    setIsFinalizing(true);
+    setFinalizeError('');
+    try {
+      await onPaymentComplete(methodSummary, total);
+      onClose();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'No se pudo guardar el cierre de la comanda.';
+      setFinalizeError(message);
+      onNotify?.({
+        id: `payment_finalize_error_${Date.now()}`,
+        type: 'HACIENDA_UPDATE',
+        title: 'No se guardó el cierre',
+        message: 'La vista de recibo permanece abierta. Revisa el estado de la mesa antes de cerrar.',
+        timestamp: new Date()
+      });
+    } finally {
+      setIsFinalizing(false);
+    }
   };
 
   const handleDownloadXmlInvoice = () => {
@@ -486,6 +505,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         {/* Close button */}
         <button
           onClick={showReceiptView ? handleFinalizeAndClose : onClose}
+          disabled={showReceiptView && isFinalizing}
           className="absolute top-5 right-5 p-1 rounded-xl text-stone-400 hover:text-stone-700 hover:bg-stone-100 transition-colors"
         >
           <X className="w-5 h-5" />
@@ -677,13 +697,15 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
                 </button>
               ) : null}
 
+              {finalizeError && <p className="col-span-full text-xs font-semibold text-red-700">{finalizeError}</p>}
               <button
                 type="button"
                 onClick={handleFinalizeAndClose}
-                className="py-3 px-3 bg-stone-900 hover:bg-stone-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-xs"
+                disabled={isFinalizing}
+                className="py-3 px-3 bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-all shadow-xs"
               >
                 <CheckCircle2 className="w-4 h-4 text-[#a9b994]" />
-                <span>Finalizar y Salir</span>
+                <span>{isFinalizing ? 'Guardando…' : 'Finalizar y Salir'}</span>
               </button>
             </div>
 

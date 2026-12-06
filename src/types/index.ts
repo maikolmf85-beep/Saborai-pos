@@ -94,6 +94,8 @@ export interface TableItem {
   selectedModifiers?: { modifierName: string; choiceName: string; extraPrice?: number }[];
   kdsStatus?: 'PENDING' | 'IN_PREPARATION' | 'READY' | 'SERVED';
   kdsOrderId?: string;
+  /** Internal marker: this line is managed by relay print tracking; it is not a delivery confirmation. */
+  printTrackingStarted?: boolean;
 }
 
 export interface ActiveOrder {
