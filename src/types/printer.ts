@@ -24,6 +24,8 @@ export interface PrinterConfig {
 export interface PrintReceiptData {
   /** Stable idempotency key for one logical print job. */
   printJobId?: string;
+  /** Preserved relay key for retries of an already-created pending batch. */
+  relayIdempotencyKey?: string;
   title?: string;
   subtitle?: string;
   orderNumber?: string | number;

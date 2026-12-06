@@ -38,3 +38,12 @@ test('sync de mesas admite roles operativos; pagos, inventario y facturas requie
   }
   assert.equal(hasRolePermission(undefined, ROLE_PERMISSIONS.offlineSync.PAYMENT), false);
 });
+
+test('el checkpoint de impresión se limita a los roles operativos del POS', () => {
+  for (const role of ['ADMIN', 'SALONERO', 'CAJERO', 'SALONERO_CAJA', 'WAITER']) {
+    assert.equal(hasRolePermission(role, ROLE_PERMISSIONS.orderPrintProgress), true);
+  }
+  for (const role of ['GUEST', 'SUPPORT', undefined]) {
+    assert.equal(hasRolePermission(role, ROLE_PERMISSIONS.orderPrintProgress), false);
+  }
+});

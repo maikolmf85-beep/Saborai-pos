@@ -4,6 +4,7 @@ export const ROLE_PERMISSIONS = {
   haciendaSettings: ['ADMIN'],
   haciendaOperations: ['ADMIN', 'CAJERO'],
   haciendaHistory: ['ADMIN', 'CAJERO'],
+  orderPrintProgress: ['ADMIN', 'SALONERO', 'CAJERO', 'SALONERO_CAJA', 'WAITER'],
   offlineSync: {
     UPDATE_TABLE: ['ADMIN', 'SALONERO', 'CAJERO', 'SALONERO_CAJA', 'WAITER'],
     PAYMENT: ['ADMIN', 'CAJERO', 'SALONERO_CAJA'],

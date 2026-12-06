@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { PrinterService } from '../src/services/printerService.ts';
+import { MemoryOrderPrintProgressCoordinator } from './order-print-coordinator-mock.mjs';
 
 class MemoryStorage {
   values = new Map();
@@ -9,11 +10,11 @@ class MemoryStorage {
   removeItem(key) { this.values.delete(key); }
 }
 
-function makeHarness(fetchHandler) {
+function makeHarness(fetchHandler, coordinator = new MemoryOrderPrintProgressCoordinator(), printerOverrides = {}) {
   const storage = new MemoryStorage();
   globalThis.window = { localStorage: storage };
   globalThis.fetch = fetchHandler;
-  const service = new PrinterService();
+  const service = new PrinterService(coordinator);
   service.setTenantContext('tenant-print-test');
   service.savePrinter({
     id: 'printer-kitchen-1',
@@ -23,7 +24,8 @@ function makeHarness(fetchHandler) {
     ipAddress: '127.0.0.1',
     port: 9100,
     paperWidth: '80mm',
-    enabled: true
+    enabled: true,
+    ...printerOverrides
   });
   return { service, storage };
 }
@@ -137,6 +139,59 @@ test('dos llamadas simultáneas del mismo lote solo llegan una vez al relay', as
   assert.equal(firstResult[0].success, true);
   assert.equal(secondResult[0].success, true);
   assert.equal(requests.length, 1);
+});
+
+test('dos terminales distintos comparten el lease y no envían dos veces el lote aceptado', async () => {
+  const requests = [];
+  let releaseRelay;
+  const coordinator = new MemoryOrderPrintProgressCoordinator();
+  const relay = async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    await new Promise(resolve => { releaseRelay = resolve; });
+    return acceptedResponse();
+  };
+  const firstTerminal = makeHarness(relay, coordinator, { id: 'prn_terminal_a' }).service;
+  const secondTerminal = makeHarness(relay, coordinator, { id: 'prn_terminal_b' }).service;
+
+  const first = firstTerminal.printPendingKitchenBarOrder(order);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  const second = secondTerminal.printPendingKitchenBarOrder(order);
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  assert.equal(requests.length, 1);
+  releaseRelay();
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.equal(firstResult[0].success, true);
+  assert.equal(secondResult[0].success, false);
+  assert.match(secondResult[0].error, /Otro terminal está procesando/);
+  assert.equal(requests[0].idempotencyKey.endsWith(':network:127.0.0.1:9100'), true);
+  assert.equal(requests.length, 1);
+
+  assert.deepEqual(await secondTerminal.printPendingKitchenBarOrder(order), []);
+  assert.equal(requests.length, 1);
+});
+
+test('un terminal retoma el lote exacto liberado tras fallo del relay', async () => {
+  const requests = [];
+  let attempt = 0;
+  const coordinator = new MemoryOrderPrintProgressCoordinator();
+  const firstTerminal = makeHarness(async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    attempt += 1;
+    return new Response('relay unavailable', { status: 503 });
+  }, coordinator).service;
+  const failed = await firstTerminal.printPendingKitchenBarOrder(order);
+  assert.equal(failed[0].success, false);
+
+  const secondTerminal = makeHarness(async (_url, options) => {
+    requests.push(JSON.parse(options.body));
+    return acceptedResponse();
+  }, coordinator, { id: 'prn_other_terminal' }).service;
+  const retry = await secondTerminal.printPendingKitchenBarOrder(order);
+  assert.equal(retry[0].success, true);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].printJobId, requests[0].printJobId);
+  assert.equal(requests[1].idempotencyKey, requests[0].idempotencyKey);
 });
 
 test('la reimpresión manual imprime la comanda completa sin modificar el progreso incremental', async () => {

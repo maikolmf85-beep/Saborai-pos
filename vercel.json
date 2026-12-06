@@ -30,6 +30,10 @@
       "destination": "/api/offline/sync?action=employee-credit"
     },
     {
+      "source": "/api/order-print-progress",
+      "destination": "/api/offline/sync?action=order-print-progress"
+    },
+    {
       "source": "/((?!api/).*)",
       "destination": "/index.html"
     }

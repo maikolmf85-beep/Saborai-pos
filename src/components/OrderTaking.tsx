@@ -110,11 +110,6 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
   const [activeSubcategory, setActiveSubcategory] = useState<string>('Todas');
   const [isListeningVoice, setIsListeningVoice] = useState(false);
   const voiceRecognitionRef = useRef<any>(null);
-  const legacyPrintLineIdsRef = useRef(new Set(
-    (table?.activeOrder?.items || [])
-      .filter(item => item.kdsStatus && !item.printTrackingStarted)
-      .map(item => item.id)
-  ));
 
   const stockPredictions = inventoryService.getStockPredictions(menuItems);
   const stockPredictionsMap = new Map(stockPredictions.map(p => [p.itemId, p]));
@@ -493,7 +488,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
       };
       return {
         ...printLine,
-        legacyBaseline: Boolean(item.kdsStatus && legacyPrintLineIdsRef.current.has(item.id))
+        legacyBaseline: Boolean(item.kdsStatus)
       };
     })
   });

@@ -1,13 +1,14 @@
 import type { PrinterConfig, PrinterRole, PrintReceiptData, PrintResult } from '../types/printer';
 import { getTenantItem, setTenantItem, tenantStorageKey } from './tenantStorage';
+import { HttpOrderPrintProgressCoordinator, type OrderPrintProgressCoordinator } from './orderPrintCloudService';
 import {
-  acknowledgePendingOrderPrintBatch,
   createEmptyOrderPrintProgress,
   initializeDestinationProgress,
   InFlightPrintDeduplicator,
   orderPrintDestinationKey,
+  orderPrintPrinterIdentity,
+  migrateLegacyOrderPrintDestination,
   planIncrementalOrderPrintBatch,
-  withPendingOrderPrintBatch,
   type OrderPrintLine,
   type OrderPrintProgress,
   type OrderPrintStation,
@@ -192,9 +193,12 @@ export class PrinterService {
   private bluetoothDeviceCache: Map<string, BluetoothDevice> = new Map();
   // Deduplicación de solicitudes concurrentes por impresora y trabajo lógico.
   private readonly printExecutor = new InFlightPrintDeduplicator<PrintResult>();
+  private readonly orderPrintProgressExecutor = new InFlightPrintDeduplicator<PrintResult[]>();
+  private readonly orderPrintProgress: OrderPrintProgressCoordinator;
 
-  constructor() {
+  constructor(orderPrintProgress: OrderPrintProgressCoordinator = new HttpOrderPrintProgressCoordinator()) {
     this.printers = [];
+    this.orderPrintProgress = orderPrintProgress;
   }
 
   private createPrintJobId(): string {
@@ -481,7 +485,7 @@ export class PrinterService {
 
     // 1. Red (Network / Ethernet / Wi-Fi)
     if (printer.connectionType === 'network') {
-      return this.printNetwork(printer, rawEscPos, receiptData.printJobId!);
+      return this.printNetwork(printer, rawEscPos, receiptData.printJobId!, receiptData.relayIdempotencyKey);
     }
 
     // 2. USB (WebUSB nativo o Bridge)
@@ -504,7 +508,7 @@ export class PrinterService {
    * explícita: nunca se debe enviar una comanda IP a la impresora predeterminada
    * del navegador.
    */
-  private async printNetwork(printer: PrinterConfig, rawData: Uint8Array, printJobId: string): Promise<PrintResult> {
+  private async printNetwork(printer: PrinterConfig, rawData: Uint8Array, printJobId: string, relayIdempotencyKey?: string): Promise<PrintResult> {
     const ip = printer.ipAddress || '192.168.1.200';
     const port = printer.port || 9100;
     const attempt = 1;
@@ -519,7 +523,7 @@ export class PrinterService {
           ip,
           port,
           printJobId,
-          idempotencyKey: `${printJobId}:${printer.id}`,
+          idempotencyKey: relayIdempotencyKey || `${printJobId}:${orderPrintPrinterIdentity(printer)}`,
           attempt,
           data: base64Data,
           paperWidth: printer.paperWidth
@@ -990,12 +994,31 @@ export class PrinterService {
     server: string;
     date?: string;
   }, station: OrderPrintStation, printer: PrinterConfig, lines: OrderPrintLine[]): Promise<PrintResult[]> {
-    const destinationKey = orderPrintDestinationKey(order.orderKey, station, printer.id);
+    const destinationIdentity = orderPrintPrinterIdentity(printer);
+    const destinationKey = orderPrintDestinationKey(order.orderKey, station, destinationIdentity);
+    return this.orderPrintProgressExecutor.run(`${this.tenantId || ''}:${destinationKey}`, () =>
+      this.printPendingToDestinationWithLease(order, station, printer, lines));
+  }
+
+  private async printPendingToDestinationWithLease(order: {
+    orderKey: string;
+    orderNumber: string;
+    tableName: string;
+    server: string;
+    date?: string;
+  }, station: OrderPrintStation, printer: PrinterConfig, lines: OrderPrintLine[]): Promise<PrintResult[]> {
+    if (!this.tenantId) {
+      return [{ success: false, printerId: printer.id, deliveryStatus: 'failed', error: 'No hay un tenant activo; no se envió la comanda.' }];
+    }
+    const destinationIdentity = orderPrintPrinterIdentity(printer);
+    const destinationKey = orderPrintDestinationKey(order.orderKey, station, destinationIdentity);
     let progress = this.readOrderPrintProgress();
     if (!progress) {
       return [{ success: false, printerId: printer.id, deliveryStatus: 'failed', error: 'No se pudo leer el control local de impresión; no se envió la comanda para evitar perder el estado.' }];
     }
 
+    const legacyDestinationKey = orderPrintDestinationKey(order.orderKey, station, printer.id);
+    progress = migrateLegacyOrderPrintDestination(progress, destinationKey, legacyDestinationKey, printer.id);
     const initialized = initializeDestinationProgress(progress, destinationKey, lines);
     if (initialized !== progress) {
       if (!this.persistOrderPrintProgress(initialized)) {
@@ -1004,16 +1027,48 @@ export class PrinterService {
       progress = initialized;
     }
 
-    const results: PrintResult[] = [];
-    while (true) {
-      const destination = progress.destinations[destinationKey];
-      let pendingBatch: PendingOrderPrintBatch | undefined = destination?.pendingBatch;
+    let shared;
+    try {
+      shared = await this.orderPrintProgress.read({
+        tenantId: this.tenantId,
+        orderKey: order.orderKey,
+        station,
+        printerId: destinationIdentity,
+        seedState: progress.destinations[destinationKey]
+      });
+    } catch (error: any) {
+      return [{
+        success: false,
+        printerId: printer.id,
+        deliveryStatus: 'failed',
+        error: error?.message || 'No se pudo leer el estado compartido; no se envió la comanda para evitar duplicados entre terminales.'
+      }];
+    }
 
+    const cacheSharedState = (state: OrderPrintProgress['destinations'][string]): boolean => {
+      const cached: OrderPrintProgress = {
+        version: 1,
+        destinations: { ...progress!.destinations, [destinationKey]: state }
+      };
+      if (!this.persistOrderPrintProgress(cached)) return false;
+      progress = cached;
+      return true;
+    };
+
+    if (!cacheSharedState(shared.state)) {
+      return [{ success: false, printerId: printer.id, deliveryStatus: 'failed', error: 'No se pudo guardar el checkpoint local de impresión; no se envió la comanda.' }];
+    }
+
+    const results: PrintResult[] = [];
+    for (let conflictAttempt = 0; conflictAttempt < 3; conflictAttempt += 1) {
+      const destination = shared.state;
+      let pendingBatch: PendingOrderPrintBatch | undefined = destination.pendingBatch;
       if (!pendingBatch) {
-        const planned = planIncrementalOrderPrintBatch(order.orderKey, station, printer.id, lines, destination);
+        const planned = planIncrementalOrderPrintBatch(order.orderKey, station, destinationIdentity, lines, destination);
         if (!planned) break;
         pendingBatch = {
           printJobId: planned.printJobId,
+          idempotencyKey: `${planned.printJobId}:${destinationIdentity}`,
           snapshots: planned.snapshots,
           receipt: {
             title: station === 'bar' ? '*** COMANDA BAR ***' : '*** COMANDA COCINA ***',
@@ -1024,35 +1079,122 @@ export class PrinterService {
             items: planned.items
           }
         };
-        const queued = withPendingOrderPrintBatch(progress, destinationKey, pendingBatch);
-        if (queued === progress || !this.persistOrderPrintProgress(queued)) {
-          results.push({ success: false, printerId: printer.id, deliveryStatus: 'failed', error: 'No se pudo guardar la comanda pendiente; no se envió para poder reintentarla sin cambiar de trabajo.' });
-          break;
-        }
-        progress = queued;
       }
 
-      const result = await this.printToConfig(printer, { ...pendingBatch.receipt, printJobId: pendingBatch.printJobId });
+      const leaseToken = this.createLeaseToken();
+      let claim;
+      try {
+        claim = await this.orderPrintProgress.claim({
+          tenantId: this.tenantId,
+          orderKey: order.orderKey,
+          station,
+          printerId: destinationIdentity,
+          expectedVersion: shared.version,
+          leaseToken,
+          ...(!destination.pendingBatch ? { pendingBatch } : {})
+        });
+      } catch (error: any) {
+        return [{
+          success: false,
+          printerId: printer.id,
+          deliveryStatus: 'failed',
+          error: error?.message || 'No se pudo reservar el lote compartido; no se envió la comanda.'
+        }];
+      }
+
+      if (claim.status === 'conflict') {
+        shared = { state: claim.state, version: claim.version };
+        if (!cacheSharedState(shared.state)) {
+          return [{ success: false, printerId: printer.id, deliveryStatus: 'failed', error: 'No se pudo guardar el checkpoint actualizado; no se envió la comanda.' }];
+        }
+        continue;
+      }
+      if (claim.status === 'busy') {
+        return [{
+          success: false,
+          printerId: printer.id,
+          printJobId: destination.pendingBatch?.printJobId,
+          deliveryStatus: 'failed',
+          error: 'Otro terminal está procesando esta comanda. El lote queda pendiente y conserva su clave idempotente.'
+        }];
+      }
+      if (claim.status !== 'claimed' || !claim.leaseToken || !claim.state.pendingBatch) {
+        return claim.status === 'no_work' ? results : [{
+          success: false,
+          printerId: printer.id,
+          deliveryStatus: 'failed',
+          error: 'No se pudo reservar un lote compartido; no se envió la comanda.'
+        }];
+      }
+
+      shared = { state: claim.state, version: claim.version };
+      const claimedBatch = claim.state.pendingBatch;
+      if (!cacheSharedState(claim.state)) {
+        await this.orderPrintProgress.release({
+          tenantId: this.tenantId, orderKey: order.orderKey, station, printerId: destinationIdentity,
+          expectedVersion: claim.version, leaseToken: claim.leaseToken
+        }).catch(() => {});
+        return [{ success: false, printerId: printer.id, deliveryStatus: 'failed', error: 'No se pudo guardar localmente el lote reservado; no se envió la comanda.' }];
+      }
+
+      const result = await this.printToConfig(printer, {
+        ...claimedBatch.receipt,
+        printJobId: claimedBatch.printJobId,
+        relayIdempotencyKey: claimedBatch.idempotencyKey || `${claimedBatch.printJobId}:${destinationIdentity}`
+      });
       if (!result.success) {
+        try {
+          const released = await this.orderPrintProgress.release({
+            tenantId: this.tenantId, orderKey: order.orderKey, station, printerId: destinationIdentity,
+            expectedVersion: claim.version, leaseToken: claim.leaseToken
+          });
+          if (released.status === 'released') {
+            shared = { state: released.state, version: released.version };
+            cacheSharedState(released.state);
+          }
+        } catch {
+          // Si no se logra liberar, la reserva expira y el siguiente intento usa el mismo lote.
+        }
         results.push(result);
         break;
       }
 
-      const latest = this.readOrderPrintProgress();
-      if (!latest) {
-        results.push({ ...result, warning: 'El relay aceptó el trabajo, pero no se pudo actualizar el control local. El mismo trabajo quedará pendiente para reintento.' });
-        break;
-      }
-      const acknowledged = acknowledgePendingOrderPrintBatch(latest, destinationKey, pendingBatch);
-      if (!this.persistOrderPrintProgress(acknowledged)) {
-        results.push({ ...result, warning: 'El relay aceptó el trabajo, pero no se pudo guardar la confirmación local. Se conservará la misma clave para evitar crear un trabajo nuevo al reintentar.' });
+      try {
+        const acknowledged = await this.orderPrintProgress.acknowledge({
+          tenantId: this.tenantId,
+          orderKey: order.orderKey,
+          station,
+          printerId: destinationIdentity,
+          expectedVersion: claim.version,
+          leaseToken: claim.leaseToken,
+          printJobId: claimedBatch.printJobId
+        });
+        if (acknowledged.status === 'acknowledged') {
+          shared = { state: acknowledged.state, version: acknowledged.version };
+          if (!cacheSharedState(acknowledged.state)) {
+            results.push({ ...result, warning: 'El relay aceptó el trabajo y el checkpoint compartido se guardó, pero falló la copia local.' });
+            break;
+          }
+        } else {
+          results.push({ ...result, warning: 'El relay aceptó el trabajo, pero cambió el estado compartido. Se conserva el mismo lote pendiente para reintentar con su clave idempotente.' });
+          break;
+        }
+      } catch {
+        results.push({ ...result, warning: 'El relay aceptó el trabajo, pero no se pudo confirmar el checkpoint compartido. Se conserva el mismo lote pendiente para reintentar con su clave idempotente.' });
         break;
       }
       results.push(result);
-      progress = acknowledged;
     }
 
     return results;
+  }
+
+  private createLeaseToken(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, character => {
+      const random = Math.floor(Math.random() * 16);
+      return (character === 'x' ? random : (random & 0x3) | 0x8).toString(16);
+    });
   }
 
   /** Sends only unacknowledged quantity deltas, with a persistent per-order/per-printer checkpoint. */

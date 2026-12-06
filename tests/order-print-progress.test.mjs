@@ -5,7 +5,9 @@ import {
   createEmptyOrderPrintProgress,
   initializeDestinationProgress,
   InFlightPrintDeduplicator,
+  migrateLegacyOrderPrintDestination,
   orderPrintDestinationKey,
+  orderPrintPrinterIdentity,
   planIncrementalOrderPrintBatch,
   runBeforeOrderExit,
   withPendingOrderPrintBatch
@@ -26,6 +28,48 @@ test('el primer envío propone todas las líneas nuevas de la estación', () => 
 
   assert.deepEqual(batch.items.map(item => [item.id, item.quantity]), [['line-1', 2]]);
   assert.match(batch.printJobId, /^order_/);
+});
+
+test('impresoras de terminales distintos comparten identidad y printJobId cuando apuntan al mismo endpoint', () => {
+  const firstPrinter = { id: 'prn_terminal_a', connectionType: 'network', ipAddress: 'PRINTER.local.', port: 9100 };
+  const secondPrinter = { id: 'prn_terminal_b', connectionType: 'network', ipAddress: 'printer.local', port: 9100 };
+  const firstIdentity = orderPrintPrinterIdentity(firstPrinter);
+  const secondIdentity = orderPrintPrinterIdentity(secondPrinter);
+  const firstState = initializeDestinationProgress(createEmptyOrderPrintProgress(), orderPrintDestinationKey(orderKey, 'cocina', firstIdentity), []);
+  const secondState = initializeDestinationProgress(createEmptyOrderPrintProgress(), orderPrintDestinationKey(orderKey, 'cocina', secondIdentity), []);
+  const firstBatch = planIncrementalOrderPrintBatch(orderKey, 'cocina', firstIdentity, [firstLine], firstState.destinations[orderPrintDestinationKey(orderKey, 'cocina', firstIdentity)]);
+  const secondBatch = planIncrementalOrderPrintBatch(orderKey, 'cocina', secondIdentity, [firstLine], secondState.destinations[orderPrintDestinationKey(orderKey, 'cocina', secondIdentity)]);
+
+  assert.equal(firstIdentity, 'network:printer.local:9100');
+  assert.equal(secondIdentity, firstIdentity);
+  assert.equal(firstBatch.printJobId, secondBatch.printJobId);
+  assert.notEqual(orderPrintPrinterIdentity({ ...secondPrinter, port: 9101 }), firstIdentity);
+});
+
+test('la migración del checkpoint local conserva el lote pendiente y su clave relay antigua', () => {
+  const oldKey = orderPrintDestinationKey(orderKey, 'cocina', 'prn_terminal_a');
+  const newKey = orderPrintDestinationKey(orderKey, 'cocina', 'network:127.0.0.1:9100');
+  const pendingBatch = {
+    printJobId: 'legacy-job-1',
+    snapshots: [{ lineKey: 'line-1', fingerprint: 'burger', quantity: 2 }],
+    receipt: { items: [{ id: 'line-1', name: 'Hamburguesa', quantity: 2 }] }
+  };
+  const progress = {
+    version: 1,
+    destinations: {
+      [oldKey]: {
+        baselineEstablished: true,
+        acknowledged: {},
+        assumedLegacy: {},
+        pendingBatch
+      }
+    }
+  };
+
+  const migrated = migrateLegacyOrderPrintDestination(progress, newKey, oldKey, 'prn_terminal_a');
+  assert.equal(migrated.destinations[newKey].pendingBatch.printJobId, 'legacy-job-1');
+  assert.equal(migrated.destinations[newKey].pendingBatch.idempotencyKey, 'legacy-job-1:prn_terminal_a');
+  assert.equal(migrated.destinations[oldKey].pendingBatch.printJobId, 'legacy-job-1');
 });
 
 test('al agregar productos o aumentar cantidades solo imprime el delta no confirmado', () => {
@@ -81,8 +125,8 @@ test('no produce otro trabajo cuando las cantidades ya fueron aceptadas', () => 
   assert.equal(planIncrementalOrderPrintBatch(orderKey, 'cocina', 'printer-kitchen-1', [firstLine], acknowledged.destinations[destinationKey]), null);
 });
 
-test('una línea heredada marcada como base no se reenvía al inicializar seguimiento, pero una línea nueva sí', () => {
-  const progress = initializedProgress([{ ...firstLine, kdsStatus: 'PENDING', legacyBaseline: true }]);
+test('una línea con KDS previo no se reenvía al inicializar seguimiento, pero una línea nueva sí', () => {
+  const progress = initializedProgress([{ ...firstLine, kdsStatus: 'PENDING', printTrackingStarted: true, legacyBaseline: true }]);
   const next = [
     { ...firstLine, notes: 'sin cebolla', kdsStatus: 'PENDING' },
     { id: 'new-line', name: 'Sopa', quantity: 1, category: 'Cocina' }
