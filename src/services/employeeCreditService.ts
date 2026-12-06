@@ -265,6 +265,55 @@ class EmployeeCreditService {
     return result;
   }
 
+  async getTransactionsForRange(tenantId: string, startAt: string, endAt: string): Promise<EmployeeCreditTransaction[]> {
+    const token = currentToken();
+    if (!token) throw new Error('Conecta este dispositivo para consultar el historial completo del período.');
+    const startTime = Date.parse(startAt);
+    const endTime = Date.parse(endAt);
+    if (!tenantId || !Number.isFinite(startTime) || !Number.isFinite(endTime) || startTime >= endTime) {
+      throw new Error('El rango de fechas del consumo no es válido.');
+    }
+
+    const maxPages = 100;
+    const serverTransactions: EmployeeCreditTransaction[] = [];
+    let offset = 0;
+    let hasMore = true;
+    let pageCount = 0;
+    while (hasMore) {
+      if (pageCount >= maxPages) throw new Error('El período contiene demasiados movimientos; reduce el rango de fechas.');
+      const params = new URLSearchParams({
+        tenantId,
+        startAt,
+        endAt,
+        offset: String(offset)
+      });
+      const response = await fetch(`/api/employee-credit?${params.toString()}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await responseData(response);
+      if (data.tenantId !== tenantId || !Array.isArray(data.transactions)) {
+        throw new Error('El servidor devolvió un historial incompleto o de otro restaurante.');
+      }
+      const page = data.transactions.map((row: any) => mapTransaction(row, tenantId, false)).filter(Boolean) as EmployeeCreditTransaction[];
+      if (data.hasMoreTransactions === true && page.length === 0) {
+        throw new Error('El servidor devolvió una página vacía con más movimientos pendientes.');
+      }
+      serverTransactions.push(...page);
+      offset += data.transactions.length;
+      hasMore = data.hasMoreTransactions === true;
+      pageCount += 1;
+    }
+
+    const cached = this.getLedger(tenantId);
+    const serverIds = new Set(serverTransactions.map(item => item.id));
+    const serverKeys = new Set(serverTransactions.map(item => item.idempotencyKey).filter(Boolean));
+    const pending = cached.transactions.filter(item => item.pending === true
+      && Date.parse(item.createdAt) >= startTime && Date.parse(item.createdAt) < endTime)
+      .filter(item => !serverIds.has(item.id) && (!item.idempotencyKey || !serverKeys.has(item.idempotencyKey)));
+    return [...pending, ...serverTransactions].sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+  }
+
   async recordPayment(params: {
     tenantId: string;
     employeeId: string;

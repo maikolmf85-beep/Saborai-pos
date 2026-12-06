@@ -142,3 +142,51 @@ test('los abonos se envían al servidor y actualizan la caché con el saldo conf
   assert.equal(transaction.type, 'PAYMENT');
   assert.equal(employeeCreditService.getBalance('tenant-a', 'ana'), 75);
 });
+
+test('la consulta de consumo por período pagina el historial completo y conserva tenant, rango y autorización', async () => {
+  resetStorage();
+  const requested = [];
+  const firstPage = Array.from({ length: 500 }, (_, index) => ({
+    id: `tx-${index}`,
+    employeeId: 'ana',
+    employeeName: 'Ana Rojas',
+    type: 'CHARGE',
+    amount: 10,
+    balanceAfter: 10,
+    createdAt: '2026-10-30T20:00:00.000Z'
+  }));
+  const lastPage = [{
+    id: 'tx-final',
+    employeeId: 'ana',
+    employeeName: 'Ana Rojas',
+    type: 'VOID',
+    amount: 10,
+    balanceAfter: 4990,
+    createdAt: '2026-10-30T21:00:00.000Z'
+  }];
+  globalThis.fetch = async (url, options) => {
+    requested.push({ url: new URL(String(url), 'http://localhost'), options });
+    const offset = Number(requested.at(-1).url.searchParams.get('offset'));
+    const transactions = offset === 0 ? firstPage : lastPage;
+    return response({
+      success: true,
+      tenantId: 'tenant-a',
+      transactions,
+      hasMoreTransactions: transactions.length === 500
+    });
+  };
+
+  const transactions = await employeeCreditService.getTransactionsForRange(
+    'tenant-a', '2026-10-30T06:00:00.000Z', '2026-10-31T06:00:00.000Z'
+  );
+
+  assert.equal(transactions.length, 501);
+  assert.equal(transactions[0].id, 'tx-final');
+  assert.deepEqual(requested.map(item => item.url.searchParams.get('offset')), ['0', '500']);
+  for (const { url, options } of requested) {
+    assert.equal(url.searchParams.get('tenantId'), 'tenant-a');
+    assert.equal(url.searchParams.get('startAt'), '2026-10-30T06:00:00.000Z');
+    assert.equal(url.searchParams.get('endAt'), '2026-10-31T06:00:00.000Z');
+    assert.equal(options.headers.Authorization, 'Bearer test-token');
+  }
+});
