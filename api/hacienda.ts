@@ -4,6 +4,8 @@ import { createRequire } from 'module';
 import { handleOptions, requireAuth, setCorsHeaders } from './_utils/security.js';
 import { supabaseAdmin } from './_utils/supabase.js';
 import { ROLE_PERMISSIONS } from './_utils/rolePermissions.js';
+import { normalizeHaciendaSequenceScope, normalizeReceptorIdentificacion, requireValidP12Pin, validateReceptorIdentificacion } from '../src/services/haciendaRules.js';
+import { canTransitionHaciendaStatus, normalizeHaciendaStatus } from '../src/services/haciendaStatus.js';
 
 const require = createRequire(import.meta.url);
 
@@ -52,7 +54,7 @@ function parseAndVerifyP12(p12Base64: string, pin: string) {
   const cleanBase64 = p12Base64.includes(',') ? p12Base64.split(',')[1].replace(/\s+/g, '') : p12Base64.replace(/\s+/g, '');
   const der = forge.util.decode64(cleanBase64);
   const asn = forge.asn1.fromDer(der);
-  const p12 = forge.pkcs12.pkcs12FromAsn1(asn, true, pin.trim());
+  const p12 = forge.pkcs12.pkcs12FromAsn1(asn, true, pin);
   
   // Buscar certificado en certBag
   let cert: any = null;
@@ -116,6 +118,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const tenantId = auth.tenantId;
   if (!tenantId) return res.status(403).json({ error: 'La sesión no tiene un restaurante asociado.' });
 
+  let submissionClaimed = false;
   try {
     const { 
       xmlString, 
@@ -141,6 +144,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       iva4,
       iva2,
       iva1,
+      ivaTotal,
       servicio10,
       atvUsername: reqAtvUser,
       atvPassword: reqAtvPass,
@@ -153,9 +157,42 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const atvUsername = (reqAtvUser || process.env.HACIENDA_USER || '').trim(); 
     const atvPassword = (reqAtvPass || process.env.HACIENDA_PASSWORD || '').trim();
     const rawP12 = reqP12 || process.env.HACIENDA_P12_BASE64;
-    const p12Pin = (reqPin || process.env.HACIENDA_PIN || '').trim();
+    let p12Pin = typeof reqPin === 'string' ? reqPin : (process.env.HACIENDA_PIN || '');
     const environment: 'sandbox' | 'production' = (reqEnv === 'production' || process.env.HACIENDA_ENV === 'production') ? 'production' : 'sandbox';
     const endpoints = HACIENDA_ENV[environment];
+
+    if (action === 'reservar-consecutivo') {
+      const scope = normalizeHaciendaSequenceScope(req.body?.branchCode, req.body?.terminalCode, req.body?.documentType);
+      if (!scope) {
+        return res.status(400).json({ error: 'Tipo de documento no válido para reservar consecutivo.' });
+      }
+      const { branchCode, terminalCode, documentType } = scope;
+      const reservation = await supabaseAdmin.rpc('reserve_hacienda_consecutive', {
+        p_tenant_id: tenantId,
+        p_branch_code: branchCode,
+        p_terminal_code: terminalCode,
+        p_document_type: documentType
+      });
+      if (reservation.error) {
+        console.warn('[Hacienda] No se pudo reservar el consecutivo:', reservation.error.message);
+        return res.status(503).json({
+          error: 'No se pudo reservar el consecutivo de forma segura. La RPC reserve_hacienda_consecutive requiere la migración pendiente aprobada y aplicada.'
+        });
+      }
+      const consecutivoNumber = Number(reservation.data);
+      if (!Number.isSafeInteger(consecutivoNumber) || consecutivoNumber < 1 || consecutivoNumber > 9999999999) {
+        return res.status(500).json({ error: 'El asignador devolvió un consecutivo fuera de rango.' });
+      }
+      return res.status(200).json({ success: true, consecutivoNumber });
+    }
+
+    if (rawP12) {
+      try {
+        p12Pin = requireValidP12Pin(p12Pin);
+      } catch {
+        return res.status(400).json({ error: 'El PIN del archivo .p12 debe contener exactamente 4 o 14 dígitos, sin espacios ni normalización.' });
+      }
+    }
 
     // ==========================================
     // ACCIÓN: TEST DE CONEXIÓN Y CERTIFICADO
@@ -269,17 +306,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         } catch { /* ignore */ }
       }
       const errorCause = statusRes.headers.get('x-error-cause') || undefined;
-      const normalizedStatus = indEstado === 'aceptado' ? 'ACCEPTED' : indEstado === 'rechazado' ? 'REJECTED' : 'PROCESSING';
-      await supabaseAdmin.from('pos_invoices').update({
-        hacienda_status: normalizedStatus,
-        error_message: normalizedStatus === 'REJECTED' ? (detalle || null) : null,
-        accepted_at: normalizedStatus === 'ACCEPTED' ? new Date().toISOString() : null
-      }).eq('tenant_id', tenantId).eq('clave', clave);
+      const normalizedStatus = statusRes.ok ? normalizeHaciendaStatus(indEstado) : null;
+      if (!normalizedStatus) {
+        return res.status(200).json({
+          success: statusRes.ok,
+          httpStatus: statusRes.status,
+          estado: undefined,
+          detalle: detalle || errorCause || 'La consulta no devolvió un estado reconocido; se conserva el estado guardado.',
+          data: statusData
+        });
+      }
+
+      const currentResult = await supabaseAdmin.from('pos_invoices')
+        .select('hacienda_status')
+        .eq('tenant_id', tenantId)
+        .eq('clave', clave)
+        .maybeSingle();
+      const currentStatus = currentResult.data?.hacienda_status;
+      let finalStatus = normalizedStatus;
+      if (currentStatus && !canTransitionHaciendaStatus(currentStatus, normalizedStatus)) {
+        finalStatus = normalizeHaciendaStatus(currentStatus) || normalizedStatus;
+      } else {
+        const updated = await supabaseAdmin.from('pos_invoices').update({
+          hacienda_status: normalizedStatus,
+          error_message: normalizedStatus === 'REJECTED' ? (detalle || null) : null,
+          accepted_at: normalizedStatus === 'ACCEPTED' ? new Date().toISOString() : null
+        }).eq('tenant_id', tenantId).eq('clave', clave).in('hacienda_status', ['PENDING', 'PROCESSING']);
+        if (updated.error) console.warn('[Hacienda] No se pudo actualizar estado consultado:', updated.error.message);
+        const confirmed = await supabaseAdmin.from('pos_invoices')
+          .select('hacienda_status')
+          .eq('tenant_id', tenantId)
+          .eq('clave', clave)
+          .maybeSingle();
+        finalStatus = normalizeHaciendaStatus(confirmed.data?.hacienda_status) || normalizedStatus;
+      }
 
       return res.status(200).json({
         success: statusRes.ok,
         httpStatus: statusRes.status,
-        estado: indEstado || undefined, // procesando | aceptado | rechazado
+        estado: finalStatus === 'ACCEPTED' ? 'aceptado' : finalStatus === 'REJECTED' ? 'rechazado' : finalStatus === 'VOIDED' ? 'anulado' : 'procesando',
         detalle: detalle || errorCause,
         data: statusData
       });
@@ -298,13 +363,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       .eq('tenant_id', tenantId)
       .eq('clave', clave)
       .maybeSingle();
-    if (existingInvoice.data && ['PROCESSING', 'ACCEPTED'].includes(existingInvoice.data.hacienda_status)) {
+    if (existingInvoice.error) {
+      return res.status(503).json({ error: 'No se pudo verificar si la clave ya fue enviada; no se reenvió el comprobante.' });
+    }
+    if (existingInvoice.data) {
+      const priorStatus = normalizeHaciendaStatus(existingInvoice.data.hacienda_status);
+      if (priorStatus === 'REJECTED' || priorStatus === 'VOIDED' || !priorStatus) {
+        return res.status(409).json({
+          success: false,
+          status: priorStatus || 'UNKNOWN',
+          error: 'Esta clave ya tiene un intento registrado y no se reenviará. Consulte el estado o emita un comprobante sustitutivo con clave nueva.'
+        });
+      }
       return res.status(200).json({
         success: true,
-        estado: existingInvoice.data.hacienda_status === 'ACCEPTED' ? 'ACEPTADO' : 'PROCESANDO',
+        estado: priorStatus === 'ACCEPTED' ? 'ACEPTADO' : 'PROCESANDO',
         clave,
         signedXmlBase64: existingInvoice.data.signed_xml_content || undefined,
-        mensaje: 'Este comprobante ya fue recibido anteriormente; no se reenvía para evitar duplicarlo.'
+        mensaje: 'Esta clave ya tiene un intento registrado; no se reenvía para evitar duplicarlo.'
       });
     }
 
@@ -340,7 +416,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         }
         console.log('=== [HACIENDA v4.4 API] XML RECIBIDO PREVIO A FIRMA XAdES-EPES ===\n' + rawXml);
         // signer.sign devuelve el XML firmado convertido directamente a Base64
-        finalXmlBase64 = await signer.sign(rawXml, cleanP12, p12Pin.trim());
+        finalXmlBase64 = await signer.sign(rawXml, cleanP12, p12Pin);
       } catch (signError: any) {
         console.error('Error firmando XML XAdES-EPES:', signError);
         return res.status(400).json({
@@ -381,10 +457,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       comprobanteXml: finalXmlBase64
     };
 
+    if (documentType === 'FE' && !normalizeReceptorIdentificacion(receptor?.identificacion || receptor?.numeroIdentificacion)) {
+      return res.status(400).json({ error: 'La Factura Electrónica requiere identificación válida del receptor.' });
+    }
     if (receptor && (receptor.identificacion || receptor.numeroIdentificacion)) {
+      const receptorTipo = String(receptor.tipoIdentificacion || '01').substring(0, 2);
+      const receptorId = normalizeReceptorIdentificacion(receptor.identificacion || receptor.numeroIdentificacion);
+      const receptorError = validateReceptorIdentificacion(receptorId, receptorTipo);
+      if (receptorError) return res.status(400).json({ error: receptorError });
       payload.receptor = {
-        tipoIdentificacion: String(receptor.tipoIdentificacion || '01').substring(0, 2),
-        numeroIdentificacion: String(receptor.identificacion || receptor.numeroIdentificacion).replace(/[^0-9]/g, '')
+        tipoIdentificacion: receptorTipo,
+        numeroIdentificacion: receptorId
       };
     }
 
@@ -408,10 +491,61 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       iva4: Number(iva4 || 0),
       iva2: Number(iva2 || 0),
       iva1: Number(iva1 || 0),
+      ivaTotal: Number(ivaTotal || 0),
       servicio10: Number(servicio10 || 0),
       clave,
       consecutivo: String(consecutivo || clave).slice(0, 20)
     };
+
+    // Reclamar la clave de forma atómica antes del POST externo. La unicidad
+    // (tenant_id, clave) evita que dos dispositivos envíen el mismo documento.
+    const claimBranch = await supabaseAdmin
+      .from('pos_branches')
+      .select('id')
+      .eq('tenant_id', tenantId)
+      .eq('is_active', true)
+      .order('created_at', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    if (claimBranch.error || !claimBranch.data) {
+      return res.status(503).json({ error: 'No hay una sucursal activa para registrar el intento; no se envió a Hacienda.' });
+    }
+    const claimTime = new Date().toISOString();
+    const claim = await supabaseAdmin.from('pos_invoices').insert({
+      tenant_id: tenantId,
+      branch_id: claimBranch.data.id,
+      clave,
+      consecutivo: String(consecutivo || clave).slice(0, 20),
+      document_type: String(documentType || 'TE').slice(0, 2),
+      hacienda_status: 'PROCESSING',
+      total: Number(total || 0),
+      invoice_data: invoiceData,
+      xml_content: rawXml || null,
+      signed_xml_content: finalXmlBase64,
+      submitted_at: claimTime
+    }).select('id').maybeSingle();
+    if (claim.error || !claim.data) {
+      const concurrentClaim = await supabaseAdmin.from('pos_invoices')
+        .select('hacienda_status, signed_xml_content')
+        .eq('tenant_id', tenantId)
+        .eq('clave', clave)
+        .maybeSingle();
+      if (concurrentClaim.data) {
+        const priorStatus = normalizeHaciendaStatus(concurrentClaim.data.hacienda_status);
+        if (priorStatus === 'REJECTED' || priorStatus === 'VOIDED' || !priorStatus) {
+          return res.status(409).json({ success: false, status: priorStatus || 'UNKNOWN', error: 'La clave ya fue reclamada; no se reenvía el comprobante.' });
+        }
+        return res.status(200).json({
+          success: true,
+          estado: priorStatus === 'ACCEPTED' ? 'ACEPTADO' : 'PROCESANDO',
+          clave,
+          signedXmlBase64: concurrentClaim.data.signed_xml_content || undefined,
+          mensaje: 'Otro intento ya reclamó esta clave; no se reenvía.'
+        });
+      }
+      return res.status(503).json({ error: 'No se pudo reclamar la clave de forma idempotente; no se envió a Hacienda.' });
+    }
+    submissionClaimed = true;
 
     // 4. Enviar a Recepción de Hacienda
     const recepcionRes = await fetch(endpoints.api, {
@@ -430,19 +564,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         ...(invoiceData && typeof invoiceData === 'object' ? invoiceData : {}),
         haciendaReception: { httpStatus: recepcionRes.status, location: receptionLocation || null, receivedAt: new Date().toISOString() }
       };
-      const branch = await supabaseAdmin
-        .from('pos_branches')
-        .select('id')
-        .eq('tenant_id', tenantId)
-        .eq('is_active', true)
-        .order('created_at', { ascending: true })
-        .limit(1)
-        .maybeSingle();
-      if (branch.data) {
-        const invoiceRecord = await supabaseAdmin.from('pos_invoices').upsert({
-          tenant_id: tenantId,
-          branch_id: branch.data.id,
-          clave,
+      const invoiceRecord = await supabaseAdmin.from('pos_invoices').update({
           consecutivo: String(consecutivo || clave).slice(0, 20),
           document_type: String(documentType || 'TE').slice(0, 2),
           hacienda_status: 'PROCESSING',
@@ -451,16 +573,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           xml_content: rawXml || null,
           signed_xml_content: finalXmlBase64,
           hacienda_reception_location: receptionLocation || null,
-          sustituye_clave: referencia?.codigo === '10' ? String(referencia.clave || '').slice(0, 50) : null,
+          sustituye_clave: referencia?.codigo === '16' ? String(referencia.clave || '').slice(0, 50) : null,
           submitted_at: new Date().toISOString()
-        }, { onConflict: 'tenant_id,clave' });
-        if (invoiceRecord.error) console.warn('[Hacienda] No se pudo persistir el comprobante:', invoiceRecord.error.message);
-        if (!invoiceRecord.error && referencia?.codigo === '10' && referencia?.clave) {
-          await supabaseAdmin.from('pos_invoices')
-            .update({ sustituido_por_clave: clave })
-            .eq('tenant_id', tenantId)
-            .eq('clave', String(referencia.clave));
-        }
+        }).eq('id', claim.data.id).eq('tenant_id', tenantId).select('id').maybeSingle();
+      if (invoiceRecord.error || !invoiceRecord.data) {
+        console.warn('[Hacienda] No se pudo actualizar la recepción reclamada:', invoiceRecord.error?.message || 'fila no encontrada');
+      }
+      if (!invoiceRecord.error && invoiceRecord.data && referencia?.codigo === '16' && referencia?.clave) {
+        await supabaseAdmin.from('pos_invoices')
+          .update({ sustituido_por_clave: clave })
+          .eq('tenant_id', tenantId)
+          .eq('clave', String(referencia.clave));
       }
       return res.status(200).json({ 
         success: true,
@@ -478,19 +601,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       try { recepcionData = rawBody ? JSON.parse(rawBody) : null; } catch { recepcionData = { raw: rawBody }; }
       console.error('Rechazo Hacienda:', recepcionRes.status, errorCause, recepcionData);
       const reason = errorCause || recepcionData?.message || recepcionData?.error_description || recepcionData?.raw || `HTTP ${recepcionRes.status}`;
-      const branch = await supabaseAdmin
-        .from('pos_branches')
-        .select('id')
-        .eq('tenant_id', tenantId)
-        .eq('is_active', true)
-        .order('created_at', { ascending: true })
-        .limit(1)
-        .maybeSingle();
-      if (branch.data) {
-        await supabaseAdmin.from('pos_invoices').upsert({
-          tenant_id: tenantId,
-          branch_id: branch.data.id,
-          clave,
+      await supabaseAdmin.from('pos_invoices').update({
           consecutivo: String(consecutivo || clave).slice(0, 20),
           document_type: String(documentType || 'TE').slice(0, 2),
           hacienda_status: 'REJECTED',
@@ -499,8 +610,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           xml_content: rawXml || null,
           signed_xml_content: finalXmlBase64,
           error_message: String(reason).slice(0, 4000)
-        }, { onConflict: 'tenant_id,clave' });
-      }
+        }).eq('id', claim.data.id).eq('tenant_id', tenantId);
       return res.status(400).json({ 
         error: `Hacienda rechazó la recepción (${recepcionRes.status}): ${reason}`, 
         status: recepcionRes.status,
@@ -512,6 +622,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   } catch (error: any) {
     console.error('Error interno Facturación:', error);
+    if (submissionClaimed) {
+      return res.status(202).json({
+        success: false,
+        estado: 'PROCESANDO',
+        clave: req.body?.clave,
+        resultadoIncierto: true,
+        error: 'El envío pudo haber llegado a Hacienda, pero no se confirmó la respuesta. Consulte el estado de esta clave; no la reenvíe.'
+      });
+    }
     return res.status(500).json({ error: 'Error interno del servidor', message: error.message });
   }
 }

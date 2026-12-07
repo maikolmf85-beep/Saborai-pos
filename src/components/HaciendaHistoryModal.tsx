@@ -15,6 +15,7 @@ import {
 import { ElectronicInvoiceCR, TenantInfo } from '../types';
 import { haciendaService } from '../services/haciendaService';
 import { downloadXmlFile } from '../services/haciendaXml';
+import { calculateHaciendaTotals } from '../services/haciendaRules';
 import { ConfirmDialog } from './ConfirmDialog';
 
 interface HaciendaHistoryModalProps {
@@ -56,6 +57,16 @@ export const HaciendaHistoryModal: React.FC<HaciendaHistoryModalProps> = ({ isOp
     inv.clave50Digitos.includes(searchTerm) || 
     (inv.receptor.nombre || '').toLowerCase().includes(searchTerm.toLowerCase())
   );
+  const printedTaxByRate = invoiceToPrint
+    ? invoiceToPrint.items.some(item => Number(item.taxRate) > 0)
+      ? calculateHaciendaTotals(invoiceToPrint.items, { simplified: tenant.taxRegime === 'SIMPLIFIED' }).taxByRate
+      : {
+          '0.13': Number(invoiceToPrint.iva13) || 0,
+          '0.04': Number(invoiceToPrint.iva4) || 0,
+          '0.02': Number(invoiceToPrint.iva2) || 0,
+          '0.01': Number(invoiceToPrint.iva1) || 0
+        }
+    : {};
 
   const getStatusBadge = (status: string) => {
     switch (status) {
@@ -91,12 +102,23 @@ export const HaciendaHistoryModal: React.FC<HaciendaHistoryModalProps> = ({ isOp
     setConfirmConfig({
       isOpen: true,
       title: '¿Emitir comprobante sustitutivo?',
-      message: 'El comprobante rechazado no tiene validez. Se conservará como rechazado y se emitirá un nuevo documento con otra clave, consecutivo y referencia oficial código 10. No se generará una nota de crédito. ¿Deseas continuar?',
+      message: 'El comprobante rechazado no tiene validez. Se conservará como rechazado y se emitirá un nuevo documento con otra clave, consecutivo y referencia oficial código 16 (sustituye comprobante electrónico rechazado). No se generará una nota de crédito. ¿Deseas continuar?',
       confirmLabel: 'Sí, emitir sustitutivo',
       type: 'warning',
       onConfirm: () => {
-        haciendaService.replaceRejectedInvoice(clave, undefined, tenant);
         setConfirmConfig(prev => ({ ...prev, isOpen: false }));
+        void haciendaService.replaceRejectedInvoice(clave, (status, message) => {
+          if (status !== 'RECHAZADO' || !message?.startsWith('No se envió a Hacienda:')) return;
+          setConfirmConfig({
+            isOpen: true,
+            title: 'No se envió a Hacienda',
+            message,
+            confirmLabel: 'Entendido',
+            cancelLabel: 'Cerrar',
+            type: 'danger',
+            onConfirm: () => setConfirmConfig(prev => ({ ...prev, isOpen: false }))
+          });
+        }, tenant);
       }
     });
   };
@@ -292,7 +314,12 @@ export const HaciendaHistoryModal: React.FC<HaciendaHistoryModalProps> = ({ isOp
 
           <div className="text-right text-xs space-y-1">
             <p>Subtotal: ₡{invoiceToPrint.subtotal.toLocaleString()}</p>
-            <p>I.V.A: ₡{invoiceToPrint.iva13.toLocaleString()}</p>
+            {Object.entries(printedTaxByRate)
+              .filter(([rate, amount]) => Number(rate) > 0 && amount > 0)
+              .map(([rate, amount]) => (
+                <p key={rate}>IVA {(Number(rate) * 100).toLocaleString('es-CR')}%: ₡{amount.toLocaleString()}</p>
+              ))}
+            <p>IVA TOTAL: ₡{(Number(invoiceToPrint.ivaTotal) || 0).toLocaleString()}</p>
             {invoiceToPrint.servicio10 > 0 && <p>Servicio 10%: ₡{invoiceToPrint.servicio10.toLocaleString()}</p>}
             <p className="font-bold text-sm mt-2 border-t border-black pt-1">Total: ₡{invoiceToPrint.totalComprobante.toLocaleString()}</p>
           </div>
