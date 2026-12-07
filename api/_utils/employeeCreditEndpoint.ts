@@ -1,8 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import { randomUUID } from 'node:crypto';
 import { supabaseAdmin } from './supabase.js';
 import { handleOptions, requireAuth, requireRole, setCorsHeaders } from './security.js';
 import { ROLE_PERMISSIONS } from './rolePermissions.js';
 import { recordEmployeeCreditTransaction } from './employeeCredit.js';
+import { mergeCreditEmployees, normalizeIndependentEmployeeName } from './employeeCreditEmployees.js';
 
 const READ_ROLES = ['ADMIN', 'CAJERO', 'SALONERO_CAJA'] as const;
 const TRANSACTION_PAGE_SIZE = 500;
@@ -76,11 +78,7 @@ export async function handleEmployeeCreditRequest(req: VercelRequest, res: Verce
       return res.status(503).json({ error: 'No se pudo cargar el registro de consumo. Verifica que la migración de crédito esté aplicada.' });
     }
 
-    const employees = (employeesResult.data || []).map((row: any) => ({
-      id: String(row.external_id),
-      name: String(row.name || 'Colaborador'),
-      active: row.is_active !== false
-    }));
+    const employees = mergeCreditEmployees(employeesResult.data || [], accountsResult.data || []);
     const employeeNames = new Map(employees.map(employee => [employee.id, employee.name]));
     const accounts = (accountsResult.data || []).map((row: any) => ({
       employeeId: String(row.employee_id),
@@ -89,7 +87,7 @@ export async function handleEmployeeCreditRequest(req: VercelRequest, res: Verce
       balance: Number(row.balance || 0),
       updatedAt: String(row.updated_at || '')
     }));
-    const accountNames = new Map(accounts.map(account => [account.employeeId, account.employeeName]));
+    const accountNames = new Map(accounts.map((account: { employeeId: string; employeeName: string }) => [account.employeeId, account.employeeName]));
     const transactions = (transactionsResult.data || []).map((row: any) => ({
       id: String(row.id),
       accountId: String(row.account_id),
@@ -110,8 +108,50 @@ export async function handleEmployeeCreditRequest(req: VercelRequest, res: Verce
     return res.status(200).json({ success: true, tenantId: auth.tenantId, accounts, employees, transactions, hasMoreTransactions: transactions.length === TRANSACTION_PAGE_SIZE });
   }
 
-  if (!requireRole(auth, res, ROLE_PERMISSIONS.offlineSync.PAYMENT)) return;
   const body = (req.body || {}) as Record<string, unknown>;
+  if (body.action === 'add-employee') {
+    if (!requireRole(auth, res, ['ADMIN'])) return;
+    let employeeName: string;
+    try {
+      employeeName = normalizeIndependentEmployeeName(body.name);
+    } catch (error: any) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : 'El nombre del funcionario es inválido.' });
+    }
+    const employeeId = `exec_${randomUUID()}`;
+    const { data, error } = await supabaseAdmin
+      .from('pos_employee_credit_accounts')
+      .insert({
+        tenant_id: auth.tenantId,
+        employee_id: employeeId,
+        employee_name: employeeName,
+        status: 'ACTIVE',
+        balance: 0
+      })
+      .select('employee_id, employee_name, status, balance, updated_at')
+      .single();
+    if (error || !data) {
+      console.error('[Employee Credit] No se pudo crear el funcionario independiente.');
+      return res.status(503).json({ error: 'No se pudo crear el funcionario de crédito.' });
+    }
+    return res.status(201).json({
+      success: true,
+      tenantId: auth.tenantId,
+      employee: {
+        id: String(data.employee_id),
+        name: String(data.employee_name),
+        active: String(data.status) === 'ACTIVE'
+      },
+      account: {
+        employeeId: String(data.employee_id),
+        employeeName: String(data.employee_name),
+        status: String(data.status),
+        balance: Number(data.balance || 0),
+        updatedAt: String(data.updated_at || '')
+      }
+    });
+  }
+
+  if (!requireRole(auth, res, ROLE_PERMISSIONS.offlineSync.PAYMENT)) return;
   if (typeof body.tenantId === 'string' && body.tenantId !== auth.tenantId) {
     return res.status(403).json({ error: 'El tenant de la operación no coincide con la sesión.' });
   }

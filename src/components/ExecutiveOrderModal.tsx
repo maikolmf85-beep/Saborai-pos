@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Search,
   UserRound,
+  UserPlus,
   Wallet,
   X
 } from 'lucide-react';
@@ -17,6 +18,7 @@ import type { UserProfile } from '../types';
 import {
   employeeCreditService,
   getSelectableEmployees,
+  mergeExecutiveOrderEmployees,
   type EmployeeCreditEmployee,
   type EmployeeCreditLedger,
   type EmployeeCreditTransaction
@@ -38,6 +40,7 @@ interface ExecutiveOrderModalProps {
   tenantId: string;
   currency?: 'CRC' | 'USD';
   isOnline?: boolean;
+  canManageEmployees?: boolean;
   initialView?: ExecutiveOrderView;
   onRecordPayment: (employee: Pick<UserProfile, 'id' | 'name'>, amount: number, idempotencyKey: string) => Promise<void>;
 }
@@ -64,6 +67,7 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
   tenantId,
   currency = 'CRC',
   isOnline = true,
+  canManageEmployees = false,
   initialView = 'new-order',
   onRecordPayment
 }) => {
@@ -85,6 +89,10 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
   const [paymentError, setPaymentError] = useState('');
   const [savingPayment, setSavingPayment] = useState(false);
   const [paymentAttempt, setPaymentAttempt] = useState<{ employeeId: string; amount: number; key: string } | null>(null);
+  const [showAddEmployee, setShowAddEmployee] = useState(false);
+  const [newEmployeeName, setNewEmployeeName] = useState('');
+  const [addingEmployee, setAddingEmployee] = useState(false);
+  const [addEmployeeError, setAddEmployeeError] = useState('');
 
   const currencyFormatter = useMemo(() => new Intl.NumberFormat('es-CR', { style: 'currency', currency }), [currency]);
   const periodRangeResult = useMemo(() => {
@@ -109,7 +117,7 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
   );
   const cachedEmployees = useMemo(() => getSelectableEmployees(staffList, ownerUserId), [staffList, ownerUserId]);
   const selectionEmployees = useMemo(
-    () => serverRosterLoaded ? ledger.employees.filter(employee => employee.active) : cachedEmployees,
+    () => mergeExecutiveOrderEmployees(cachedEmployees, serverRosterLoaded ? ledger.employees : []),
     [serverRosterLoaded, ledger.employees, cachedEmployees]
   );
   const searchedEmployees = useMemo(() => selectionEmployees.filter(employee =>
@@ -247,6 +255,27 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
     setSearch('');
   };
 
+  const addExecutiveEmployee = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canManageEmployees || addingEmployee) return;
+    setAddingEmployee(true);
+    setAddEmployeeError('');
+    try {
+      const employee = await employeeCreditService.addEmployee(tenantId, newEmployeeName);
+      setLedger(current => ({
+        ...current,
+        employees: mergeExecutiveOrderEmployees(current.employees, [employee])
+      }));
+      setServerRosterLoaded(true);
+      setNewEmployeeName('');
+      setShowAddEmployee(false);
+    } catch (error) {
+      setAddEmployeeError(error instanceof Error ? error.message : 'No se pudo agregar el funcionario.');
+    } finally {
+      setAddingEmployee(false);
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-stone-950/70 p-3 backdrop-blur-sm sm:p-5">
       <section
@@ -295,6 +324,39 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
 
           {activeView === 'new-order' ? (
             <div className="space-y-4">
+              <section aria-label="Personal para Comandas Ejecutivas" className="flex flex-col gap-2 rounded-2xl border border-[#a9b994]/40 bg-[#a9b994]/10 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h3 className="text-xs font-black text-stone-800">Personal para Comandas Ejecutivas</h3>
+                  <p className="mt-1 text-[10px] leading-relaxed text-stone-600">Esta lista de consumo es independiente de los roles autorizados para abrir mesas.</p>
+                </div>
+                {canManageEmployees && (
+                  <button type="button" onClick={() => { setShowAddEmployee(value => !value); setAddEmployeeError(''); }} disabled={!isOnline}
+                    className="inline-flex min-h-10 shrink-0 items-center justify-center gap-2 rounded-xl border border-[#588157]/30 bg-white px-3 text-xs font-bold text-[#456746] transition hover:bg-[#588157]/10 disabled:cursor-not-allowed disabled:opacity-50">
+                    <UserPlus className="h-4 w-4" /> Agregar funcionario
+                  </button>
+                )}
+              </section>
+              {showAddEmployee && canManageEmployees && (
+                <form onSubmit={addExecutiveEmployee} className="space-y-3 rounded-2xl border border-stone-200 bg-white p-3.5">
+                  <label htmlFor="executive-new-employee-name" className="block text-xs font-bold text-stone-700">Nombre del funcionario
+                    <input id="executive-new-employee-name" autoFocus maxLength={120} required value={newEmployeeName}
+                      onChange={event => { setNewEmployeeName(event.target.value); setAddEmployeeError(''); }}
+                      placeholder="Escribe el nombre completo"
+                      className="mt-1.5 min-h-11 w-full rounded-xl border border-stone-200 px-3 text-sm font-normal text-stone-900 outline-none focus:border-[#588157] focus:ring-4 focus:ring-[#588157]/10" />
+                  </label>
+                  <p className="text-[10px] leading-relaxed text-stone-500">Se agrega solo al registro de Comandas Ejecutivas; no crea un usuario POS ni un PIN.</p>
+                  {addEmployeeError && <p role="alert" className="text-xs font-medium text-rose-700">{addEmployeeError}</p>}
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" onClick={() => { setShowAddEmployee(false); setAddEmployeeError(''); }} disabled={addingEmployee}
+                      className="min-h-10 rounded-xl px-3 text-xs font-bold text-stone-600 hover:bg-stone-100 disabled:opacity-50">Cancelar</button>
+                    <button type="submit" disabled={!isOnline || addingEmployee || !newEmployeeName.trim()}
+                      className="inline-flex min-h-10 items-center justify-center gap-2 rounded-xl bg-[#588157] px-4 text-xs font-bold text-white transition hover:bg-[#466c45] disabled:cursor-not-allowed disabled:opacity-50">
+                      {addingEmployee ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />}
+                      {addingEmployee ? 'Guardando…' : 'Guardar funcionario'}
+                    </button>
+                  </div>
+                </form>
+              )}
               <div className="relative">
                 <Search aria-hidden="true" className="absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-stone-400" />
                 <label className="sr-only" htmlFor="executive-employee-search">Buscar colaborador por nombre</label>
@@ -320,7 +382,7 @@ export const ExecutiveOrderModal: React.FC<ExecutiveOrderModalProps> = ({
                 <div className="rounded-2xl border border-dashed border-stone-300 bg-stone-50 px-4 py-10 text-center">
                   <UserRound className="mx-auto mb-2 h-6 w-6 text-stone-300" />
                   <p className="text-sm font-semibold text-stone-600">{search ? 'No hay colaboradores con ese nombre.' : 'No hay colaboradores activos disponibles.'}</p>
-                  {!search && <p className="mt-1 text-xs text-stone-400">Agrega o activa colaboradores en Equipo y Personal.</p>}
+                  {!search && <p className="mt-1 text-xs text-stone-400">Agrega un funcionario ejecutivo aquí o activa colaboradores en Equipo y Personal.</p>}
                 </div>
               )}
               <div className="flex items-start gap-2 rounded-2xl border border-emerald-100 bg-emerald-50 px-3.5 py-3 text-[11px] leading-relaxed text-emerald-900">

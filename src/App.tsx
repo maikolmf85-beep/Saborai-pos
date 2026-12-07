@@ -49,6 +49,7 @@ import { isCloudTenantUuid, projectTableLayout, readTableLayout, seedTableLayout
 import { mergeConcurrentTableLayouts } from './services/tableLayoutConcurrency';
 import { normalizeTenantZones, persistTenantZones, resolveTenantZones } from './services/tenantZones';
 import { readTableSnapshot } from './services/tableSync';
+import { getDefaultTableServerName, isTableServiceServerName } from './services/tableWaiterAssignment';
 import { supabaseClient } from './lib/supabaseClient';
 import { WifiOff, Lock, Eye, ChefHat } from 'lucide-react';
 
@@ -1322,13 +1323,15 @@ export function App() {
   };
 
   const handleOpenOrder = (table: Table) => {
-    const fallbackServer = currentUser?.name || staffList[0]?.name || 'Salonero';
-    if (!table.activeOrder || !table.activeOrder.server || table.activeOrder.server === 'Mesero General' || table.activeOrder.server === 'Salonero general') {
+    const fallbackServer = getDefaultTableServerName(currentUser, staffList, 'Salonero');
+    const assignedServer = table.activeOrder?.server;
+    const assignedServerIsEligible = isTableServiceServerName(assignedServer, staffList, currentUser);
+    if (!table.activeOrder || !assignedServerIsEligible) {
       const ensuredTable: Table = {
         ...table,
         activeOrder: {
           orderNumber: table.activeOrder?.orderNumber || `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
-          server: (table.activeOrder?.server && table.activeOrder.server !== 'Mesero General' && table.activeOrder.server !== 'Salonero general') ? table.activeOrder.server : fallbackServer,
+          server: assignedServerIsEligible ? assignedServer! : fallbackServer,
           openedAt: table.activeOrder?.openedAt || new Date().toLocaleTimeString('es-CR', { hour: '2-digit', minute: '2-digit' }),
           subAccounts: table.activeOrder?.subAccounts || [{ id: 1, name: 'Cuenta 1' }],
           items: table.activeOrder?.items || []
@@ -1366,7 +1369,7 @@ export function App() {
       y: 0,
       activeOrder: {
         orderNumber: `LLE-${Math.floor(1000 + Math.random() * 9000)}`,
-        server: currentUser?.name || staffList[0]?.name || 'Mostrador',
+        server: getDefaultTableServerName(currentUser, staffList, 'Mostrador'),
         openedAt: new Date().toLocaleTimeString('es-CR', { hour: '2-digit', minute: '2-digit' }),
         subAccounts: [{ id: 1, name: 'Para Llevar' }],
         items: []
@@ -1395,7 +1398,7 @@ export function App() {
       y: 0,
       activeOrder: {
         orderNumber: `EMP-${Math.floor(1000 + Math.random() * 9000)}`,
-        server: currentUser?.name || 'Caja',
+        server: getDefaultTableServerName(currentUser, staffList, 'Caja'),
         openedAt: new Date().toLocaleTimeString('es-CR', { hour: '2-digit', minute: '2-digit' }),
         subAccounts: [{ id: 1, name: employee.name }],
         items: [],
@@ -2100,6 +2103,7 @@ export function App() {
         tenantId={tenant.id}
         currency={tenant.currency}
         isOnline={isOnline && localDB.isOnline()}
+        canManageEmployees={currentUser?.role === 'ADMIN'}
         initialView={executiveOrderInitialView}
         onClose={() => setIsExecutiveOrderOpen(false)}
         onSelectEmployee={handleExecutiveOrder}
@@ -2231,7 +2235,11 @@ export function App() {
                  const modifierExtra = selectedModifiers.reduce((sum: number, mod: any) => sum + (Number(mod.extraPrice) || 0), 0);
                  const newOrder = {
                     orderNumber: selectedTableForOrder.activeOrder?.orderNumber || `ORD-${Date.now()}`,
-                    server: selectedTableForOrder.activeOrder?.server || currentUser?.name || 'Mesero',
+                    server: selectedTableForOrder.zone === 'Comanda Ejecutiva'
+                      ? selectedTableForOrder.activeOrder?.server || 'Caja'
+                      : isTableServiceServerName(selectedTableForOrder.activeOrder?.server, staffList, currentUser)
+                        ? selectedTableForOrder.activeOrder!.server
+                        : getDefaultTableServerName(currentUser, staffList, 'Salonero'),
                     openedAt: selectedTableForOrder.activeOrder?.openedAt || new Date().toISOString(),
                     subAccounts: selectedTableForOrder.activeOrder?.subAccounts || [{ id: 1, name: 'General' }],
                     items: [

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { employeeCreditService, getSelectableEmployees } from '../src/services/employeeCreditService.ts';
+import { employeeCreditService, getSelectableEmployees, mergeExecutiveOrderEmployees } from '../src/services/employeeCreditService.ts';
 
 const memory = new Map();
 globalThis.window = {};
@@ -23,12 +23,58 @@ test('el selector devuelve colaboradores activos solo con id y nombre, sin puest
   const employees = getSelectableEmployees([
     { id: 'owner', name: 'Dueño', role: 'ADMIN', active: true },
     { id: 'ana', name: 'Ana Rojas', role: 'CAJERO', active: true },
+    { id: 'cook', name: 'Cocinero', role: 'COCINERO', active: true },
+    { id: 'misc', name: 'Misceláneo', role: 'MISCELANEO', active: true },
     { id: 'inactive', name: 'Colaborador inactivo', role: 'SALONERO', active: false },
     { id: 'ana', name: 'Ana duplicada', role: 'SALONERO', active: true }
   ], 'owner');
 
-  assert.deepEqual(employees, [{ id: 'ana', name: 'Ana Rojas', active: true }]);
-  assert.equal('role' in employees[0], false);
+  assert.deepEqual(employees, [
+    { id: 'ana', name: 'Ana Rojas', active: true },
+    { id: 'cook', name: 'Cocinero', active: true },
+    { id: 'misc', name: 'Misceláneo', active: true }
+  ]);
+  employees.forEach(employee => assert.equal('role' in employee, false));
+});
+
+test('la lista ejecutiva une personal POS y funcionarios independientes, con datos cloud prioritarios', () => {
+  const employees = mergeExecutiveOrderEmployees(
+    [
+      { id: 'cook', name: 'Cocinero local', active: true },
+      { id: 'waiter', name: 'Salonero', active: true }
+    ],
+    [
+      { id: 'cook', name: 'Cocinero actualizado', active: false },
+      { id: 'exec-1', name: 'Funcionario ejecutivo', active: true }
+    ]
+  );
+
+  assert.deepEqual(employees, [
+    { id: 'exec-1', name: 'Funcionario ejecutivo', active: true },
+    { id: 'waiter', name: 'Salonero', active: true }
+  ]);
+});
+
+test('el alta ejecutiva se guarda en el padrón de consumo y valida tenant y respuesta', async () => {
+  resetStorage();
+  let request;
+  globalThis.fetch = async (url, options) => {
+    request = { url, options, body: JSON.parse(options.body) };
+    return response({
+      success: true,
+      tenantId: 'tenant-a',
+      employee: { id: 'exec_1', name: 'Cocinero de noche', active: true }
+    });
+  };
+
+  const employee = await employeeCreditService.addEmployee('tenant-a', '  Cocinero de noche  ');
+  assert.equal(request.url, '/api/employee-credit');
+  assert.equal(request.options.method, 'POST');
+  assert.equal(request.options.headers.Authorization, 'Bearer test-token');
+  assert.deepEqual(request.body, { action: 'add-employee', tenantId: 'tenant-a', name: 'Cocinero de noche' });
+  assert.deepEqual(employee, { id: 'exec_1', name: 'Cocinero de noche', active: true });
+  assert.deepEqual(employeeCreditService.getLedger('tenant-a').employees, [employee]);
+  assert.deepEqual(mergeExecutiveOrderEmployees([], employeeCreditService.getLedger('tenant-a').employees), [employee]);
 });
 
 test('los cargos locales se guardan por tenant, son pendientes y se deduplican por clave', () => {

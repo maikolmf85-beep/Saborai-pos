@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 
 const migration = await readFile(new URL('../supabase/migrations/20261030000000_employee_credit_atomic_rpc.sql', import.meta.url), 'utf8');
+const independentEmployeeMigration = await readFile(new URL('../supabase/migrations/20261207000000_employee_credit_independent_employees.sql', import.meta.url), 'utf8');
 
 test('la migración es autocontenida y crea las dos tablas con sus restricciones', () => {
   assert.match(migration, /create table if not exists public\.pos_employee_credit_accounts/i);
@@ -46,4 +47,12 @@ test('la función aplica idempotencia y actualiza saldo en la misma transacción
 test('la RPC solo puede ejecutarla service_role', () => {
   assert.match(migration, /revoke all on function public\.apply_employee_credit_transaction[\s\S]*from public, anon, authenticated/i);
   assert.match(migration, /grant execute on function public\.apply_employee_credit_transaction[\s\S]*to service_role/i);
+});
+
+test('la migración ejecutiva permite cargos a cuentas independientes activas del mismo tenant sin crear perfiles POS', () => {
+  assert.match(independentEmployeeMigration, /create or replace function public\.apply_employee_credit_transaction/i);
+  assert.match(independentEmployeeMigration, /a\.tenant_id\s*=\s*p_tenant_id[\s\S]*a\.employee_id\s*=\s*btrim\(p_employee_id\)[\s\S]*a\.status\s*=\s*'ACTIVE'\s+or\s+p_transaction_type\s*=\s*'PAYMENT'/i);
+  assert.doesNotMatch(independentEmployeeMigration, /insert\s+into\s+public\.pos_employees/i);
+  assert.match(independentEmployeeMigration, /revoke all on function public\.apply_employee_credit_transaction[\s\S]*from public, anon, authenticated/i);
+  assert.match(independentEmployeeMigration, /grant execute on function public\.apply_employee_credit_transaction[\s\S]*to service_role/i);
 });

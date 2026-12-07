@@ -27,6 +27,7 @@ import { printerService } from '../services/printerService';
 import { runBeforeOrderExit } from '../services/orderPrintProgress';
 import { inventoryService } from '../services/inventoryService';
 import { getConfiguredOrRecommendedModifiers } from '../services/modifierRecommendationService';
+import { getDefaultTableServerName, isGenericTableServer } from '../services/tableWaiterAssignment';
 
 interface OrderTakingProps {
   table: Table;
@@ -55,15 +56,9 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
   onOpenQuickSwitch,
   staffList = []
 }) => {
-  const assignedServerName = (
-    table?.activeOrder?.server &&
-    table.activeOrder.server !== 'Mesero General' &&
-    table.activeOrder.server !== 'Salonero general' &&
-    table.activeOrder.server !== 'Salonero General' &&
-    table.activeOrder.server !== 'Mesero'
-  )
+  const assignedServerName = table?.activeOrder?.server && !isGenericTableServer(table.activeOrder.server)
     ? table.activeOrder.server
-    : (currentUser?.name || staffList[0]?.name || 'Salonero Encargado');
+    : getDefaultTableServerName(currentUser, staffList, 'Salonero Encargado');
 
   const [activeCategory, setActiveCategory] = useState<string>('Todas');
   const [searchTerm, setSearchTerm] = useState('');

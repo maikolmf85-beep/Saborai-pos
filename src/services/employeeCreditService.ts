@@ -115,6 +115,22 @@ export function getSelectableEmployees(staffList: Array<Pick<UserProfile, 'id' |
   return [...unique.values()].sort((left, right) => left.name.localeCompare(right.name, 'es'));
 }
 
+export function mergeExecutiveOrderEmployees(
+  rosterEmployees: readonly EmployeeCreditEmployee[],
+  creditEmployees: readonly EmployeeCreditEmployee[] = []
+): EmployeeCreditEmployee[] {
+  const unique = new Map<string, EmployeeCreditEmployee>();
+  for (const employee of rosterEmployees) {
+    if (employee?.id && employee.name?.trim()) unique.set(employee.id, employee);
+  }
+  for (const employee of creditEmployees) {
+    if (employee?.id && employee.name?.trim()) unique.set(employee.id, employee);
+  }
+  return [...unique.values()]
+    .filter(employee => employee.active)
+    .sort((left, right) => left.name.localeCompare(right.name, 'es'));
+}
+
 class EmployeeCreditService {
   getLedger(tenantId: string): EmployeeCreditLedger {
     const stored = getTenantItem<any>(LEDGER_STORAGE_KEY, tenantId);
@@ -263,6 +279,38 @@ class EmployeeCreditService {
     };
     this.saveLedger(tenantId, result);
     return result;
+  }
+
+  async addEmployee(tenantId: string, name: string): Promise<EmployeeCreditEmployee> {
+    const normalizedName = typeof name === 'string' ? name.trim() : '';
+    if (!tenantId || !normalizedName || normalizedName.length > 120) {
+      throw new Error('Ingresa un nombre de funcionario válido (máximo 120 caracteres).');
+    }
+    const token = currentToken();
+    if (!token) throw new Error('Inicia sesión como administrador para agregar funcionarios ejecutivos.');
+
+    const response = await fetch('/api/employee-credit', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ action: 'add-employee', tenantId, name: normalizedName })
+    });
+    const data = await responseData(response);
+    if (data.success !== true || data.tenantId !== tenantId
+      || typeof data.employee?.id !== 'string' || typeof data.employee?.name !== 'string') {
+      throw new Error('El servidor no confirmó el alta del funcionario ejecutivo.');
+    }
+
+    const employee: EmployeeCreditEmployee = {
+      id: data.employee.id,
+      name: data.employee.name,
+      active: data.employee.active !== false
+    };
+    const ledger = this.getLedger(tenantId);
+    this.saveLedger(tenantId, { ...ledger, employees: mergeEmployee(ledger.employees, employee) });
+    return employee;
   }
 
   async getTransactionsForRange(tenantId: string, startAt: string, endAt: string): Promise<EmployeeCreditTransaction[]> {

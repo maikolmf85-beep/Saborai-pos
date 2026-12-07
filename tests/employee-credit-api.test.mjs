@@ -7,6 +7,10 @@ import {
   normalizeEmployeeCreditRecordInput,
   recordEmployeeCreditTransaction
 } from '../api/_utils/employeeCredit.ts';
+import {
+  mergeCreditEmployees,
+  normalizeIndependentEmployeeName
+} from '../api/_utils/employeeCreditEmployees.ts';
 
 const validInput = {
   tenantId: 'tenant-1',
@@ -116,4 +120,34 @@ test('convierte respuestas de la RPC con saldo y clave ya aplicada a resultado s
   assert.equal(result.type, 'PAYMENT');
   assert.equal(result.balanceAfter, 5);
   assert.equal(result.alreadyApplied, true);
+});
+
+
+test('normaliza nombres de funcionarios independientes y fusiona cuentas sin duplicar POS', () => {
+  assert.equal(normalizeIndependentEmployeeName('  María Ejecutiva  '), 'María Ejecutiva');
+  assert.throws(() => normalizeIndependentEmployeeName(' '.repeat(2)), /nombre/i);
+  assert.throws(() => normalizeIndependentEmployeeName('x'.repeat(121)), /nombre/i);
+  assert.deepEqual(mergeCreditEmployees(
+    [{ external_id: 'pos-1', name: 'POS Ana', is_active: false }],
+    [
+      { employee_id: 'pos-1', employee_name: 'Cuenta Ana', status: 'ACTIVE' },
+      { employee_id: 'exec-1', employee_name: 'Ejecutiva', status: 'SUSPENDED' }
+    ]
+  ), [
+    { id: 'pos-1', name: 'POS Ana', active: false },
+    { id: 'exec-1', name: 'Ejecutiva', active: false }
+  ]);
+});
+
+test('el alta independiente exige ADMIN, usa tenant autenticado y no altera el flujo de pagos', () => {
+  assert.match(creditEndpoint, /body\.action === 'add-employee'/);
+  assert.match(creditEndpoint, /requireRole\(auth, res, \['ADMIN'\]\)/);
+  assert.match(creditEndpoint, /employee_id: employeeId/);
+  assert.match(creditEndpoint, /tenant_id: auth\.tenantId/);
+  assert.match(creditEndpoint, /status: 'ACTIVE'/);
+  assert.match(creditEndpoint, /balance: 0/);
+  assert.match(creditEndpoint, /randomUUID\(\)/);
+  assert.match(creditEndpoint, /if \(!requireRole\(auth, res, ROLE_PERMISSIONS\.offlineSync\.PAYMENT\)\) return;/);
+  assert.doesNotMatch(creditEndpoint, /role\s*:/);
+  assert.doesNotMatch(creditEndpoint, /pin\s*:/i);
 });
