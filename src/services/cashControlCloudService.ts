@@ -2,6 +2,7 @@ import type { CashRegister, CashShift } from '../types/cashShift';
 import { getTenantItem } from './tenantStorage';
 import { isSupabaseConfigured, supabaseClient } from '../lib/supabaseClient';
 import { archiveCashRegisterInCloud, getVisibleCashRegisters } from './cashRegisterDeletion';
+import { requireRestoredSupabaseSession } from './requireSupabaseSession';
 
 const DEVICE_KEY_STORAGE = 'saborai_cash_control_device_key';
 const MIGRATION_MARKER_PREFIX = 'saborai_cash_control_migration:';
@@ -126,6 +127,17 @@ class CashControlCloudService {
     return Boolean(isSupabaseConfigured && supabaseClient);
   }
 
+  subscribeToAuthenticatedSession(onSessionReady: () => void): () => void {
+    if (!supabaseClient) return () => {};
+    const { data } = supabaseClient.auth.onAuthStateChange((event, session) => {
+      if (!session || (event !== 'SIGNED_IN' && event !== 'TOKEN_REFRESHED')) return;
+      // Supabase auth callbacks must stay synchronous; schedule the follow-up read
+      // after the SDK releases its auth lock.
+      setTimeout(onSessionReady, 0);
+    });
+    return () => data.subscription.unsubscribe();
+  }
+
   getMigrationMarker(tenantId: string): string | null {
     if (typeof window === 'undefined' || !tenantId) return null;
     return localStorage.getItem(`${MIGRATION_MARKER_PREFIX}${tenantId}`);
@@ -178,6 +190,7 @@ class CashControlCloudService {
   async getCloudSnapshot(tenantId: string): Promise<CashControlCloudSnapshot> {
     if (!tenantId) throw new Error('Tenant ID es requerido para cargar cajas y turnos.');
     if (!supabaseClient) throw new Error('Supabase no está configurado en este dispositivo.');
+    await requireRestoredSupabaseSession(supabaseClient.auth);
 
     const [branchesResult, registersResult, shiftsResult, terminalResult] = await Promise.all([
       supabaseClient.from('pos_branches').select('id, tenant_id, code, name').eq('tenant_id', tenantId),

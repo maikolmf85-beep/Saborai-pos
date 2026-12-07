@@ -47,9 +47,11 @@ import { runTenantBoundToolSequence } from './services/nyzaToolSequence';
 import { getTenantItem, hasTenantItem, migrateLegacyDataToTenant, setActiveTenantId, setTenantItem, startCleanDemoSession } from './services/tenantStorage';
 import { isCloudTenantUuid, projectTableLayout, readTableLayout, seedTableLayoutIfMissing, subscribeToTableLayout, tableLayoutSignature, upsertTableLayout, validateTableLayout, TableLayoutItem } from './services/tableLayoutCloudService';
 import { mergeConcurrentTableLayouts } from './services/tableLayoutConcurrency';
+import { applyPendingTableLayout, clearPendingTableLayout, isPendingTableLayoutApplied, persistPendingTableLayout, readPendingTableLayout } from './services/pendingTableLayout';
 import { normalizeTenantZones, persistTenantZones, resolveTenantZones } from './services/tenantZones';
 import { readTableSnapshot } from './services/tableSync';
 import { getDefaultTableServerName, isTableServiceServerName } from './services/tableWaiterAssignment';
+import { createKdsDispatchId } from './services/kdsDispatchId';
 import { supabaseClient } from './lib/supabaseClient';
 import { WifiOff, Lock, Eye, ChefHat } from 'lucide-react';
 
@@ -506,8 +508,10 @@ export function App() {
   const layoutWriteTimerRef = useRef<number | null>(null);
   const pendingLayoutSignatureRef = useRef<string | null>(null);
   const layoutRetryAttemptsRef = useRef(0);
+  const layoutFailureNotifiedRef = useRef(false);
 
   const handleUpdateTables = (updatedTables: Table[], skipBroadcast = false) => {
+    const previousLayout = projectTableLayout(tablesRef.current);
     let nextTables = updatedTables;
     if (skipBroadcast) {
       const currentById = new Map(tablesRef.current.map(table => [table.id, table]));
@@ -539,13 +543,36 @@ export function App() {
     tablesRef.current = nextTables;
     setTables(nextTables);
     if (!skipBroadcast) broadcastTables(nextTables);
+    if (!skipBroadcast && isCloudTenantUuid(tenant.id)) {
+      const nextLayout = projectTableLayout(nextTables);
+      if (tableLayoutSignature(previousLayout) !== tableLayoutSignature(nextLayout)) {
+        const syncState = tableLayoutSyncRef.current;
+        const offlineBase = offlineSnapshotBaseRef.current?.tenantId === tenant.id
+          ? offlineSnapshotBaseRef.current.layout
+          : null;
+        const baseLayout = syncState.tenantId === tenant.id && syncState.remoteLayout
+          ? syncState.remoteLayout
+          : offlineBase || previousLayout;
+        if (!persistPendingTableLayout(tenant.id, baseLayout, nextLayout)) {
+          addNotification({
+            id: `layout_backup_error_${Date.now()}`,
+            type: 'SYNC_ERROR',
+            title: 'No se pudo respaldar el plano',
+            message: 'El cambio todavía puede sincronizarse, pero no se guardó la copia local. Mantén esta pantalla abierta hasta confirmar el guardado.',
+            timestamp: new Date()
+          });
+        }
+      }
+    }
     try {
       const useCentralLayout = Boolean(supabaseClient && isCloudTenantUuid(tenant.id));
       setTenantItem('tables', useCentralLayout ? tablesWithoutLocalLayout(nextTables) : nextTables, tenant.id);
     } catch {}
   };
 
-  const [shiftsVersion, setShiftsVersion] = useState(0);
+  const [, setShiftsVersion] = useState(0);
+
+  useEffect(() => cashShiftService.subscribe(() => setShiftsVersion(version => version + 1)), []);
 
   // Cada sesión usa su propio espacio operativo. Al cambiar de tenant se
   // descarta el estado en memoria anterior y se carga únicamente el nuevo.
@@ -617,6 +644,19 @@ export function App() {
   useEffect(() => {
     const tenantId = tenant.id;
     let cancelled = false;
+    const pendingAtStart = readPendingTableLayout(tenantId);
+    if (pendingAtStart) {
+      const restoredLayout = applyPendingTableLayout(
+        pendingAtStart.baseLayout,
+        pendingAtStart.layout,
+        projectTableLayout(tablesRef.current)
+      );
+      const restoredTables = mergeCloudLayoutIntoTables(tablesRef.current, restoredLayout);
+      if (tableLayoutSignature(projectTableLayout(restoredTables)) !== tableLayoutSignature(projectTableLayout(tablesRef.current))) {
+        tablesRef.current = restoredTables;
+        setTables(restoredTables);
+      }
+    }
     const syncState = {
       tenantId,
       ready: false,
@@ -630,6 +670,7 @@ export function App() {
     layoutWriteTimerRef.current = null;
     pendingLayoutSignatureRef.current = null;
     layoutRetryAttemptsRef.current = 0;
+    layoutFailureNotifiedRef.current = false;
 
     const legacyTables = migrateLegacyTablePositions(tablesRef.current, tenantId);
     const legacySignature = tableLayoutSignature(projectTableLayout(legacyTables));
@@ -652,9 +693,17 @@ export function App() {
       const knownBase = syncState.remoteLayout ?? offlineBase;
       const hasLocalChanges = knownBase !== null
         && currentSignature !== tableLayoutSignature(knownBase);
-      const resolvedLayout = hasLocalChanges
+      let resolvedLayout = hasLocalChanges
         ? mergeConcurrentTableLayouts(knownBase || [], currentLayout, record.layout)
         : record.layout;
+      const pending = readPendingTableLayout(tenantId);
+      const pendingAcknowledged = pending && isPendingTableLayoutApplied(pending, record.layout);
+      if (pending && !pendingAcknowledged) {
+        resolvedLayout = applyPendingTableLayout(pending.baseLayout, pending.layout, resolvedLayout);
+      } else if (pending && pendingAcknowledged) {
+        clearPendingTableLayout(tenantId, pending.layout);
+        layoutFailureNotifiedRef.current = false;
+      }
       if (offlineBase) offlineSnapshotBaseRef.current = null;
       syncState.remoteUpdatedAt = record.updatedAt || syncState.remoteUpdatedAt;
       syncState.remoteLayout = record.layout;
@@ -669,7 +718,7 @@ export function App() {
       layoutWriteTimerRef.current = null;
       pendingLayoutSignatureRef.current = null;
       layoutRetryAttemptsRef.current = 0;
-      if (hasLocalChanges || signature !== currentSignature) {
+      if (hasLocalChanges || signature !== currentSignature || Boolean(pending && !pendingAcknowledged)) {
         tablesRef.current = next;
         setTables(next);
       }
@@ -690,7 +739,14 @@ export function App() {
       if (!initial.available) {
         // Supabase is optional, offline, or the migration is not installed.
         syncState.ready = true;
-        syncState.signature = tableLayoutSignature(projectTableLayout(tablesRef.current));
+        const pending = readPendingTableLayout(tenantId);
+        syncState.signature = pending
+          ? tableLayoutSignature(pending.baseLayout)
+          : tableLayoutSignature(projectTableLayout(tablesRef.current));
+        if (pending) {
+          tablesRef.current = [...tablesRef.current];
+          setTables(tablesRef.current);
+        }
         return;
       }
       if (initial.exists && initial.record) {
@@ -715,7 +771,14 @@ export function App() {
         else syncState.ready = true;
       } else {
         syncState.ready = true;
-        syncState.signature = tableLayoutSignature(projectTableLayout(tablesRef.current));
+        const pending = readPendingTableLayout(tenantId);
+        syncState.signature = pending
+          ? tableLayoutSignature(pending.baseLayout)
+          : tableLayoutSignature(projectTableLayout(tablesRef.current));
+        if (pending) {
+          tablesRef.current = [...tablesRef.current];
+          setTables(tablesRef.current);
+        }
       }
     })();
     return () => {
@@ -753,19 +816,31 @@ export function App() {
         const latestState = tableLayoutSyncRef.current;
         const latestLayout = projectTableLayout(tablesRef.current);
         if (latestState !== syncState || !latestState.ready || tableLayoutSignature(latestLayout) !== signature || pendingLayoutSignatureRef.current !== signature) return;
-        const saved = await upsertTableLayout(tenant.id, layout, latestState.remoteLayout || []);
+        const pendingBeforeWrite = readPendingTableLayout(tenant.id);
+        const baseLayout = latestState.remoteLayout || pendingBeforeWrite?.baseLayout || [];
+        const saved = await upsertTableLayout(tenant.id, layout, baseLayout);
         if (latestState !== tableLayoutSyncRef.current) return;
         if (saved) {
           const savedSignature = tableLayoutSignature(saved.layout);
           const pendingSignature = pendingLayoutSignatureRef.current;
+          const pending = readPendingTableLayout(tenant.id);
+          const pendingAcknowledged = pending && isPendingTableLayoutApplied(pending, saved.layout);
+          const resolvedLayout = pending && !pendingAcknowledged
+            ? applyPendingTableLayout(pending.baseLayout, pending.layout, saved.layout)
+            : saved.layout;
           latestState.signature = savedSignature;
           latestState.remoteLayout = saved.layout;
           latestState.remoteUpdatedAt = saved.updatedAt || latestState.remoteUpdatedAt;
           layoutRetryAttemptsRef.current = 0;
+          layoutFailureNotifiedRef.current = false;
+          if (pending && pendingAcknowledged) clearPendingTableLayout(tenant.id, pending.layout);
           if (pendingSignature === signature) {
+            if (pending && !pendingAcknowledged) {
+              persistPendingTableLayout(tenant.id, saved.layout, resolvedLayout);
+            }
             pendingLayoutSignatureRef.current = null;
             const current = tablesRef.current;
-            const reconciled = mergeCloudLayoutIntoTables(current, saved.layout);
+            const reconciled = mergeCloudLayoutIntoTables(current, resolvedLayout);
             if (tableLayoutSignature(projectTableLayout(reconciled)) !== tableLayoutSignature(projectTableLayout(current))) {
               tablesRef.current = reconciled;
               setTables(reconciled);
@@ -773,6 +848,11 @@ export function App() {
                 const useCentralLayout = Boolean(supabaseClient && isCloudTenantUuid(tenant.id));
                 setTenantItem('tables', useCentralLayout ? tablesWithoutLocalLayout(reconciled) : reconciled, tenant.id);
               } catch {}
+            } else if (pending && !pendingAcknowledged) {
+              // Keep the backup and force the layout effect to retry against the
+              // newly confirmed remote base instead of treating this as complete.
+              tablesRef.current = [...current];
+              setTables(tablesRef.current);
             }
           } else if (!pendingSignature && tableLayoutSignature(projectTableLayout(tablesRef.current)) !== savedSignature) {
             // Un evento Realtime pudo haber cancelado el debounce mientras este
@@ -783,6 +863,16 @@ export function App() {
           return;
         }
         if (pendingLayoutSignatureRef.current !== signature) return;
+        if (!layoutFailureNotifiedRef.current) {
+          layoutFailureNotifiedRef.current = true;
+          addNotification({
+            id: `layout_sync_error_${Date.now()}`,
+            type: 'SYNC_ERROR',
+            title: 'No se confirmó el guardado del plano',
+            message: 'El POS seguirá reintentando y no borrará el cambio local pendiente hasta recibir confirmación del servidor.',
+            timestamp: new Date()
+          });
+        }
         // Retry with bounded backoff while this tenant remains open; IndexedDB
         // also retains the latest offline snapshot for recovery after a reload.
         layoutRetryAttemptsRef.current += 1;
@@ -1076,6 +1166,19 @@ export function App() {
           restoredTables = mergeCloudLayoutIntoTables(snapshotTables, resolvedLayout);
         } else if (snapshotBase) {
           offlineSnapshotBaseRef.current = { tenantId: tenant.id, layout: snapshotBase };
+        }
+        const pendingLayout = readPendingTableLayout(tenant.id);
+        if (pendingLayout) {
+          if (syncState.remoteLayout && isPendingTableLayoutApplied(pendingLayout, syncState.remoteLayout)) {
+            clearPendingTableLayout(tenant.id, pendingLayout.layout);
+          } else {
+            const resolvedPendingLayout = applyPendingTableLayout(
+              pendingLayout.baseLayout,
+              pendingLayout.layout,
+              projectTableLayout(restoredTables)
+            );
+            restoredTables = mergeCloudLayoutIntoTables(restoredTables, resolvedPendingLayout);
+          }
         }
         tablesRef.current = restoredTables;
         setTables(restoredTables);
@@ -1504,21 +1607,24 @@ export function App() {
     void localDB.enqueueOfflineAction('EMIT_INVOICE', invoicePayload, 'Factura guardada sin conexión', tenant.id);
   };
 
-  const handleSaveOrder = async (tableToSave: Table): Promise<void> => {
-    if (!tableToSave) return;
-    const existingItemIds = new Set(
-      tables.find(existingTable => existingTable.id === tableToSave.id)?.activeOrder?.items.map(item => item.id) || []
-    );
+  const handleSaveOrder = async (tableToSave: Table): Promise<Table> => {
+    const existingItems = tablesRef.current.find(existingTable => existingTable.id === tableToSave.id)?.activeOrder?.items || [];
+    const existingItemsById = new Map(existingItems.map(item => [item.id, item] as const));
     const updatedTable: Table = {
       ...tableToSave,
       activeOrder: tableToSave.activeOrder
         ? {
             ...tableToSave.activeOrder,
-            items: tableToSave.activeOrder.items.map(item => ({
-              ...item,
-              printTrackingStarted: item.printTrackingStarted || !existingItemIds.has(item.id),
-              selectedModifiers: item.selectedModifiers?.map(modifier => ({ ...modifier }))
-            }))
+            items: tableToSave.activeOrder.items.map(item => {
+              const currentItem = existingItemsById.get(item.id);
+              return {
+                ...item,
+                ...(currentItem?.kdsStatus ? { kdsStatus: currentItem.kdsStatus } : {}),
+                ...(currentItem?.kdsOrderId ? { kdsOrderId: currentItem.kdsOrderId } : {}),
+                printTrackingStarted: item.printTrackingStarted || !existingItemsById.has(item.id),
+                selectedModifiers: item.selectedModifiers?.map(modifier => ({ ...modifier }))
+              };
+            })
           }
         : undefined
     };
@@ -1534,7 +1640,12 @@ export function App() {
       const newKdsOrders: KDSOrder[] = [];
 
       if (newKitchenItems.length > 0) {
-        const orderId = `kds_c_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        const orderId = createKdsDispatchId(
+          tenant.id,
+          updatedTable.activeOrder.orderNumber,
+          'Cocina',
+          newKitchenItems.map(item => item.id)
+        );
         newKitchenItems.forEach(i => { i.kdsStatus = 'PENDING'; i.kdsOrderId = orderId; });
         const maxPrepTime = Math.max(0, ...newKitchenItems.map(i => {
           const menuIt = menuItems.find(m => m.name === i.name);
@@ -1561,7 +1672,12 @@ export function App() {
       }
 
       if (newBarItems.length > 0) {
-        const orderId = `kds_b_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        const orderId = createKdsDispatchId(
+          tenant.id,
+          updatedTable.activeOrder.orderNumber,
+          'Bar',
+          newBarItems.map(item => item.id)
+        );
         newBarItems.forEach(i => { i.kdsStatus = 'PENDING'; i.kdsOrderId = orderId; });
         const maxPrepTime = Math.max(0, ...newBarItems.map(i => {
           const menuIt = menuItems.find(m => m.name === i.name);
@@ -1589,7 +1705,8 @@ export function App() {
 
       if (newKdsOrders.length > 0) {
         setKdsOrders(prev => {
-          const next = [...prev, ...newKdsOrders];
+          const existingOrderIds = new Set(prev.map(order => order.id));
+          const next = [...prev, ...newKdsOrders.filter(order => !existingOrderIds.has(order.id))];
           broadcastKdsOrders(next);
           return next;
         });
@@ -1628,6 +1745,7 @@ export function App() {
     } else {
       await localDB.enqueueOfflineAction('UPDATE_TABLE', updatedTable, orderDescription, tenant.id);
     }
+    return updatedTable;
   };
 
   const handleUpdateTenantStatus = (status: SubscriptionStatus, graceEnds?: string) => {

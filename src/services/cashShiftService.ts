@@ -46,6 +46,10 @@ class CashShiftService {
   private cloudSyncInFlight = false;
   private cloudHydrating = false;
   private cloudRealtimeUnsubscribe: (() => void) | null = null;
+  private cloudAuthUnsubscribe: (() => void) | null = null;
+  private cloudRefreshInFlight = false;
+  private cloudRefreshQueued = false;
+  private stateListeners = new Set<() => void>();
 
   constructor() {
     this.resetInMemoryState();
@@ -74,10 +78,26 @@ class CashShiftService {
       this.loadFromStorage();
     }
     this.cloudRealtimeUnsubscribe?.();
+    this.cloudAuthUnsubscribe?.();
     this.cloudRealtimeUnsubscribe = cashControlCloudService.subscribe(tenantId, () => {
       void this.refreshFromCloud();
     });
+    this.cloudAuthUnsubscribe = cashControlCloudService.subscribeToAuthenticatedSession(() => {
+      void this.refreshFromCloud();
+    });
+    this.notifyStateChange();
     void this.reconcileWithCloud(tenantId);
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.stateListeners.add(listener);
+    return () => this.stateListeners.delete(listener);
+  }
+
+  private notifyStateChange(): void {
+    this.stateListeners.forEach(listener => {
+      try { listener(); } catch (error) { console.warn('[CashControl] Listener falló:', error); }
+    });
   }
 
   private resetInMemoryState(): void {
@@ -130,6 +150,7 @@ class CashShiftService {
     } catch (e) {
       console.warn('Error saving shifts to storage:', e);
     }
+    this.notifyStateChange();
   }
 
   // --- Cash Registers Management ---
@@ -526,7 +547,7 @@ class CashShiftService {
     }
   }
 
-  private async reconcileWithCloud(tenantId: string): Promise<void> {
+  private async reconcileWithCloud(_tenantId: string): Promise<void> {
     if (!cashControlCloudService.isAvailable()) return;
     try {
       // Al iniciar o cambiar de tenant, Supabase es la fuente de verdad.
@@ -540,23 +561,43 @@ class CashShiftService {
 
   private async refreshFromCloud(): Promise<void> {
     if (!this.tenantId || !cashControlCloudService.isAvailable()) return;
+    if (this.cloudRefreshInFlight) {
+      this.cloudRefreshQueued = true;
+      return;
+    }
+
+    this.cloudRefreshInFlight = true;
     try {
-      const snapshot = await cashControlCloudService.getCloudSnapshot(this.tenantId);
-      const state = cashControlCloudService.toLocalState(snapshot);
-      this.cloudHydrating = true;
-      this.registers = state.registers;
-      this.activeShiftsMap = state.activeShiftsMap;
-      this.shiftsHistory = state.shiftsHistory;
-      if (state.currentTerminalId && this.registers.some(register => register.id === state.currentTerminalId)) {
-        this.currentTerminalId = state.currentTerminalId;
-      } else if (!this.registers.some(register => register.id === this.currentTerminalId)) {
-        this.currentTerminalId = (this.registers.find(register => register.isDefault) || this.registers[0])?.id || '';
-      }
-      this.saveToStorage(false);
-    } catch (error) {
-      console.warn('[CashControl] No se pudo refrescar el estado cloud:', error);
+      do {
+        this.cloudRefreshQueued = false;
+        const tenantId: string | null = this.tenantId;
+        if (!tenantId || !cashControlCloudService.isAvailable()) break;
+        try {
+          const snapshot = await cashControlCloudService.getCloudSnapshot(tenantId);
+          if (this.tenantId !== tenantId) continue;
+          const state = cashControlCloudService.toLocalState(snapshot);
+          this.cloudHydrating = true;
+          try {
+            this.registers = state.registers;
+            this.activeShiftsMap = state.activeShiftsMap;
+            this.shiftsHistory = state.shiftsHistory;
+            if (state.currentTerminalId && this.registers.some(register => register.id === state.currentTerminalId)) {
+              this.currentTerminalId = state.currentTerminalId;
+            } else if (!this.registers.some(register => register.id === this.currentTerminalId)) {
+              this.currentTerminalId = (this.registers.find(register => register.isDefault) || this.registers[0])?.id || '';
+            }
+            this.saveToStorage(false);
+          } finally {
+            this.cloudHydrating = false;
+          }
+        } catch (error) {
+          console.warn('[CashControl] No se pudo refrescar el estado cloud:', error);
+        }
+      } while (this.cloudRefreshQueued);
     } finally {
       this.cloudHydrating = false;
+      this.cloudRefreshInFlight = false;
+      this.notifyStateChange();
     }
   }
 

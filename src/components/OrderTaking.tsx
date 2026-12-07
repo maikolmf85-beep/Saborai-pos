@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { MenuItem, Table, TableItem, SubAccount, TenantInfo, UserRole, UserProfile } from '../types';
 import { 
   Sparkles, 
@@ -28,12 +28,13 @@ import { runBeforeOrderExit } from '../services/orderPrintProgress';
 import { inventoryService } from '../services/inventoryService';
 import { getConfiguredOrRecommendedModifiers } from '../services/modifierRecommendationService';
 import { getDefaultTableServerName, isGenericTableServer } from '../services/tableWaiterAssignment';
+import { VoiceFinalResultCollector } from '../services/voiceFinalResultCollector';
 
 interface OrderTakingProps {
   table: Table;
   tenant: TenantInfo;
   menuItems: MenuItem[];
-  onSaveOrder: (updatedTable: Table) => void | Promise<void>;
+  onSaveOrder: (updatedTable: Table) => void | Table | Promise<void | Table>;
   onBackToTables: () => void;
   onDirectInvoice?: (table: Table) => void;
   onNotify?: (notif: PosNotification) => void;
@@ -105,6 +106,14 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
   const [activeSubcategory, setActiveSubcategory] = useState<string>('Todas');
   const [isListeningVoice, setIsListeningVoice] = useState(false);
   const voiceRecognitionRef = useRef<any>(null);
+
+  useEffect(() => () => {
+    const recognition = voiceRecognitionRef.current;
+    voiceRecognitionRef.current = null;
+    if (recognition) {
+      try { recognition.abort(); } catch {}
+    }
+  }, []);
 
   const stockPredictions = inventoryService.getStockPredictions(menuItems);
   const stockPredictionsMap = new Map(stockPredictions.map(p => [p.itemId, p]));
@@ -237,6 +246,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
   };
 
   const startVoiceOrder = () => {
+    if (voiceRecognitionRef.current) return;
     // @ts-ignore
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
@@ -252,26 +262,39 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
       return;
     }
 
+    let recognition: any = null;
     try {
-      const recognition = new SpeechRecognition();
+      recognition = new SpeechRecognition();
       recognition.lang = 'es-CR';
       recognition.continuous = false;
       recognition.interimResults = false;
 
-      recognition.onstart = () => setIsListeningVoice(true);
-      recognition.onresult = (event: any) => {
-        const transcript = Array.from(event.results)
-          .map((result: any) => result[0].transcript)
-          .join('');
+      const finalResults = new VoiceFinalResultCollector();
+      let transcriptConsumed = false;
+      const finishRecognition = () => {
+        if (voiceRecognitionRef.current !== recognition) return;
+        voiceRecognitionRef.current = null;
         setIsListeningVoice(false);
-        parseAndExecuteVoiceCommand(transcript);
+        if (transcriptConsumed) return;
+        transcriptConsumed = true;
+        const transcript = finalResults.getTranscript();
+        if (transcript) parseAndExecuteVoiceCommand(transcript);
       };
-      recognition.onerror = () => setIsListeningVoice(false);
-      recognition.onend = () => setIsListeningVoice(false);
+
+      recognition.onstart = () => {
+        if (voiceRecognitionRef.current === recognition) setIsListeningVoice(true);
+      };
+      recognition.onresult = (event: any) => {
+        if (voiceRecognitionRef.current !== recognition) return;
+        finalResults.add(event.results);
+      };
+      recognition.onerror = finishRecognition;
+      recognition.onend = finishRecognition;
 
       voiceRecognitionRef.current = recognition;
       recognition.start();
     } catch {
+      if (voiceRecognitionRef.current === recognition) voiceRecognitionRef.current = null;
       setIsListeningVoice(false);
     }
   };
@@ -544,7 +567,12 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
     const updatedTable = buildUpdatedTable(printItems);
 
     try {
-      await onSaveOrder(updatedTable);
+      const savedTable = await onSaveOrder(updatedTable);
+      const confirmedItems = savedTable?.activeOrder?.items || updatedTable.activeOrder?.items || printItems;
+      setCurrentOrderItems(confirmedItems.map(item => ({
+        ...item,
+        selectedModifiers: item.selectedModifiers?.map(modifier => ({ ...modifier }))
+      })));
       const results = await printerService.printPendingKitchenBarOrder(printOrderPayload(printItems, getOrderNumber()));
       reportPrintResults(results, 'incremental', true);
     } catch (error) {
@@ -570,7 +598,9 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
 
     try {
       await runBeforeOrderExit({
-        save: () => onSaveOrder(updatedTable),
+        save: async () => {
+          await onSaveOrder(updatedTable);
+        },
         dispatch: async () => {
           const results = await printerService.printPendingKitchenBarOrder(printOrderPayload(printItems, getOrderNumber()));
           reportPrintResults(results, 'incremental', false, false);
