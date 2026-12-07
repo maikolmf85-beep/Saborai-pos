@@ -8,6 +8,7 @@ import {
   persistPendingTableLayout,
   readPendingTableLayout
 } from '../src/services/pendingTableLayout.ts';
+import { parseTableLayoutReadResult } from '../src/services/tableLayoutValidation.ts';
 import { VoiceFinalResultCollector } from '../src/services/voiceFinalResultCollector.ts';
 import { createKdsDispatchId } from '../src/services/kdsDispatchId.ts';
 
@@ -75,6 +76,33 @@ test('un cambio local pendiente sobrevive la lectura remota y mantiene cambios r
   assert.deepEqual(merged, [layoutItem('A', 30), layoutItem('B', 50), layoutItem('C', 70)]);
   assert.equal(isPendingTableLayoutApplied({ baseLayout: base, layout: pending, savedAt: 'now' }, merged), true);
   assert.equal(isPendingTableLayoutApplied({ baseLayout: base, layout: pending, savedAt: 'now' }, remote), false);
+});
+
+test('una lectura fallida del plano no se confunde con una fila ausente confirmada', () => {
+  const failed = parseTableLayoutReadResult(null, { message: 'permission denied' });
+  assert.equal(failed.available, false);
+  assert.equal(failed.exists, false);
+  assert.equal(failed.record, null);
+  assert.equal(failed.error, 'permission denied');
+
+  const absent = parseTableLayoutReadResult(null, null);
+  assert.equal(absent.available, true);
+  assert.equal(absent.exists, false);
+  assert.equal(absent.error, undefined);
+
+  const invalid = parseTableLayoutReadResult({ layout: [{ id: 'incompleto' }] });
+  assert.equal(invalid.available, false);
+  assert.match(invalid.error, /validación/);
+});
+
+test('al recuperar Supabase, el fallback local sin cambios no desplaza las mesas remotas', () => {
+  const fallbackBase = [layoutItem('A', 15), layoutItem('B', 50)];
+  const localEdit = [layoutItem('A', 30), layoutItem('B', 50)];
+  const confirmedRemote = [layoutItem('A', 15), layoutItem('B', 82)];
+  assert.deepEqual(
+    applyPendingTableLayout(fallbackBase, localEdit, confirmedRemote),
+    [layoutItem('A', 30), layoutItem('B', 82)]
+  );
 });
 
 test('cada resultado final acumulado de Web Speech se procesa una sola vez por sesión', () => {

@@ -1,6 +1,6 @@
 import { supabaseClient } from '../lib/supabaseClient';
 import { persistTableLayoutWithClient } from './tableLayoutConcurrency';
-import { validateTableLayout } from './tableLayoutValidation';
+import { parseTableLayoutReadResult, validateTableLayout } from './tableLayoutValidation';
 import type { TableLayoutReadResult, TableLayoutRecord } from './tableLayoutValidation';
 
 export { projectTableLayout, tableLayoutSignature, validateTableLayout } from './tableLayoutValidation';
@@ -24,7 +24,9 @@ function asRecord(data: any): TableLayoutRecord | null {
 
 export async function readTableLayout(tenantId: string): Promise<TableLayoutReadResult> {
   if (!isCloudTenantUuid(tenantId) || !supabaseClient) {
-    return { available: false, exists: false, record: null };
+    return parseTableLayoutReadResult(null, new Error(
+      !isCloudTenantUuid(tenantId) ? 'El tenant no tiene un UUID válido para leer el plano.' : 'Supabase no está configurado en este dispositivo.'
+    ));
   }
   try {
     const { data, error } = await supabaseClient
@@ -32,14 +34,9 @@ export async function readTableLayout(tenantId: string): Promise<TableLayoutRead
       .select('layout, updated_at')
       .eq('tenant_id', tenantId)
       .maybeSingle();
-    if (error) return { available: false, exists: false, record: null };
-    if (!data) return { available: true, exists: false, record: null };
-    const record = asRecord(data);
-    return record
-      ? { available: true, exists: true, record }
-      : { available: false, exists: false, record: null };
-  } catch {
-    return { available: false, exists: false, record: null };
+    return parseTableLayoutReadResult(data, error);
+  } catch (error) {
+    return parseTableLayoutReadResult(null, error);
   }
 }
 
@@ -67,7 +64,7 @@ export async function seedTableLayoutIfMissing(
 ): Promise<TableLayoutReadResult> {
   const validated = validateTableLayout(layout);
   if (!isCloudTenantUuid(tenantId) || !supabaseClient || !validated) {
-    return { available: false, exists: false, record: null };
+    return parseTableLayoutReadResult(null, new Error('No se pudo validar el tenant, la conexión o la geometría para sembrar el plano.'));
   }
   const existing = await readTableLayout(tenantId);
   if (!existing.available || existing.exists) return existing;
@@ -75,10 +72,10 @@ export async function seedTableLayoutIfMissing(
     const { error } = await supabaseClient
       .from('pos_table_layouts')
       .upsert({ tenant_id: tenantId, layout: validated }, { onConflict: 'tenant_id', ignoreDuplicates: true });
-    if (error) return { available: false, exists: false, record: null };
+    if (error) return parseTableLayoutReadResult(null, error);
     return await readTableLayout(tenantId);
-  } catch {
-    return { available: false, exists: false, record: null };
+  } catch (error) {
+    return parseTableLayoutReadResult(null, error);
   }
 }
 

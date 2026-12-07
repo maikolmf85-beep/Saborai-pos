@@ -22,6 +22,40 @@ export interface TableLayoutReadResult {
   available: boolean;
   exists: boolean;
   record: TableLayoutRecord | null;
+  error?: string;
+}
+
+function readErrorMessage(error: unknown): string {
+  if (typeof error === 'string' && error.trim()) return error;
+  if (error && typeof error === 'object' && 'message' in error) {
+    const message = String((error as { message?: unknown }).message || '').trim();
+    if (message) return message;
+  }
+  return 'Error de lectura desconocido.';
+}
+
+export function parseTableLayoutReadResult(data: unknown, error?: unknown): TableLayoutReadResult {
+  if (error !== undefined && error !== null) {
+    return { available: false, exists: false, record: null, error: readErrorMessage(error) };
+  }
+  if (data === null || data === undefined) return { available: true, exists: false, record: null };
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return { available: false, exists: false, record: null, error: 'La fila del plano en Supabase tiene un formato inválido.' };
+  }
+
+  const row = data as Record<string, unknown>;
+  const layout = validateTableLayout(row.layout);
+  if (!layout) {
+    return { available: false, exists: false, record: null, error: 'El plano guardado en Supabase no pasó la validación.' };
+  }
+  return {
+    available: true,
+    exists: true,
+    record: {
+      layout,
+      updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null
+    }
+  };
 }
 
 function isFiniteNumber(value: unknown): value is number {

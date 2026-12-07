@@ -90,6 +90,13 @@ function tablesWithoutLocalLayout(tables: Table[]): Table[] {
   });
 }
 
+function readSnapshotTableLayout(snapshot: { tableLayoutBase?: unknown; tables?: unknown } | null | undefined): TableLayoutItem[] | null {
+  const savedLayout = validateTableLayout(snapshot?.tableLayoutBase);
+  if (savedLayout) return savedLayout;
+  const savedTables = readTableSnapshot(snapshot?.tables);
+  return savedTables ? validateTableLayout(projectTableLayout(savedTables as Table[])) : null;
+}
+
 function migrateLegacyTablePositions(tables: Table[], tenantId: string): Table[] {
   if (typeof window === 'undefined') return tables;
   try {
@@ -506,9 +513,12 @@ export function App() {
   }>({ tenantId: '', ready: false, signature: '', remoteUpdatedAt: null, remoteLayout: null });
   const offlineSnapshotBaseRef = useRef<{ tenantId: string; layout: TableLayoutItem[] } | null>(null);
   const layoutWriteTimerRef = useRef<number | null>(null);
+  const layoutReadRetryTimerRef = useRef<number | null>(null);
   const pendingLayoutSignatureRef = useRef<string | null>(null);
   const layoutRetryAttemptsRef = useRef(0);
+  const layoutReadRetryAttemptsRef = useRef(0);
   const layoutFailureNotifiedRef = useRef(false);
+  const layoutReadFailureNotifiedRef = useRef(false);
 
   const handleUpdateTables = (updatedTables: Table[], skipBroadcast = false) => {
     const previousLayout = projectTableLayout(tablesRef.current);
@@ -668,9 +678,13 @@ export function App() {
     offlineSnapshotBaseRef.current = null;
     if (layoutWriteTimerRef.current !== null) window.clearTimeout(layoutWriteTimerRef.current);
     layoutWriteTimerRef.current = null;
+    if (layoutReadRetryTimerRef.current !== null) window.clearTimeout(layoutReadRetryTimerRef.current);
+    layoutReadRetryTimerRef.current = null;
     pendingLayoutSignatureRef.current = null;
     layoutRetryAttemptsRef.current = 0;
+    layoutReadRetryAttemptsRef.current = 0;
     layoutFailureNotifiedRef.current = false;
+    layoutReadFailureNotifiedRef.current = false;
 
     const legacyTables = migrateLegacyTablePositions(tablesRef.current, tenantId);
     const legacySignature = tableLayoutSignature(projectTableLayout(legacyTables));
@@ -718,6 +732,10 @@ export function App() {
       layoutWriteTimerRef.current = null;
       pendingLayoutSignatureRef.current = null;
       layoutRetryAttemptsRef.current = 0;
+      layoutReadRetryAttemptsRef.current = 0;
+      layoutReadFailureNotifiedRef.current = false;
+      if (layoutReadRetryTimerRef.current !== null) window.clearTimeout(layoutReadRetryTimerRef.current);
+      layoutReadRetryTimerRef.current = null;
       if (hasLocalChanges || signature !== currentSignature || Boolean(pending && !pendingAcknowledged)) {
         tablesRef.current = next;
         setTables(next);
@@ -733,12 +751,30 @@ export function App() {
     }
 
     const unsubscribe = subscribeToTableLayout(tenantId, applyRemoteLayout);
-    void (async () => {
+    const scheduleReadRetry = (message?: string) => {
+      if (cancelled || layoutReadRetryTimerRef.current !== null) return;
+      if (!layoutReadFailureNotifiedRef.current) {
+        layoutReadFailureNotifiedRef.current = true;
+        addNotification({
+          id: `layout_read_error_${Date.now()}`,
+          type: 'SYNC_ERROR',
+          title: 'No se pudo cargar el plano guardado',
+          message: `${message || 'La lectura de Supabase falló.'} Se conserva la última geometría local y no se sembrará la cuadrícula de respaldo.`,
+          timestamp: new Date()
+        });
+      }
+      layoutReadRetryAttemptsRef.current += 1;
+      const retryDelay = Math.min(5_000 * layoutReadRetryAttemptsRef.current, 60_000);
+      layoutReadRetryTimerRef.current = window.setTimeout(() => {
+        layoutReadRetryTimerRef.current = null;
+        void readInitialLayout();
+      }, retryDelay);
+    };
+    async function readInitialLayout() {
       const initial = await readTableLayout(tenantId);
       if (cancelled || tableLayoutSyncRef.current !== syncState) return;
       if (!initial.available) {
-        // Supabase is optional, offline, or the migration is not installed.
-        syncState.ready = true;
+        syncState.ready = !supabaseClient;
         const pending = readPendingTableLayout(tenantId);
         syncState.signature = pending
           ? tableLayoutSignature(pending.baseLayout)
@@ -747,8 +783,10 @@ export function App() {
           tablesRef.current = [...tablesRef.current];
           setTables(tablesRef.current);
         }
+        if (supabaseClient) scheduleReadRetry(initial.error);
         return;
       }
+      layoutReadRetryAttemptsRef.current = 0;
       if (initial.exists && initial.record) {
         const incomingTime = initial.record.updatedAt ? Date.parse(initial.record.updatedAt) : 0;
         const listenerTime = syncState.remoteUpdatedAt ? Date.parse(syncState.remoteUpdatedAt) : 0;
@@ -757,35 +795,52 @@ export function App() {
         return;
       }
 
-      // Re-check/insert-on-conflict ensures a concurrent device's plan wins;
-      // use the latest local snapshot only when the tenant has no cloud row.
-      const seeded = await seedTableLayoutIfMissing(
-        tenantId,
-        projectTableLayout(tablesRef.current)
-      );
+      // Solo una lectura válida que confirma la ausencia de fila permite sembrar.
+      // Si hay geometría de un snapshot confirmado, se restaura antes de usarla.
+      let confirmedBase = offlineSnapshotBaseRef.current?.tenantId === tenantId
+        ? offlineSnapshotBaseRef.current.layout
+        : null;
+      if (!confirmedBase) {
+        try {
+          const snapshot = await localDB.getTenantSnapshot(tenantId);
+          if (cancelled || tableLayoutSyncRef.current !== syncState) return;
+          confirmedBase = readSnapshotTableLayout(snapshot);
+        } catch {}
+      }
+      if (confirmedBase) {
+        offlineSnapshotBaseRef.current = { tenantId, layout: confirmedBase };
+        const restored = mergeCloudLayoutIntoTables(tablesRef.current, confirmedBase);
+        if (tableLayoutSignature(projectTableLayout(restored)) !== tableLayoutSignature(projectTableLayout(tablesRef.current))) {
+          tablesRef.current = restored;
+          setTables(restored);
+        }
+      }
+      const pending = readPendingTableLayout(tenantId);
+      const seedBase = confirmedBase || projectTableLayout(tablesRef.current);
+      const seedLayout = pending
+        ? applyPendingTableLayout(pending.baseLayout, pending.layout, seedBase)
+        : seedBase;
+      const seeded = await seedTableLayoutIfMissing(tenantId, seedLayout);
       if (cancelled || tableLayoutSyncRef.current !== syncState) return;
       if (seeded.available && seeded.exists && seeded.record) {
+        layoutReadFailureNotifiedRef.current = false;
         const incomingTime = seeded.record.updatedAt ? Date.parse(seeded.record.updatedAt) : 0;
         const listenerTime = syncState.remoteUpdatedAt ? Date.parse(syncState.remoteUpdatedAt) : 0;
         if (!syncState.remoteUpdatedAt || incomingTime >= listenerTime) applyRemoteLayout(seeded.record);
         else syncState.ready = true;
       } else {
-        syncState.ready = true;
-        const pending = readPendingTableLayout(tenantId);
-        syncState.signature = pending
-          ? tableLayoutSignature(pending.baseLayout)
-          : tableLayoutSignature(projectTableLayout(tablesRef.current));
-        if (pending) {
-          tablesRef.current = [...tablesRef.current];
-          setTables(tablesRef.current);
-        }
+        syncState.ready = false;
+        scheduleReadRetry(seeded.error || 'No se pudo confirmar el plano después de sembrarlo.');
       }
-    })();
+    }
+    void readInitialLayout();
     return () => {
       cancelled = true;
       unsubscribe?.();
       if (layoutWriteTimerRef.current !== null) window.clearTimeout(layoutWriteTimerRef.current);
       layoutWriteTimerRef.current = null;
+      if (layoutReadRetryTimerRef.current !== null) window.clearTimeout(layoutReadRetryTimerRef.current);
+      layoutReadRetryTimerRef.current = null;
       pendingLayoutSignatureRef.current = null;
     };
   }, [tenant.id]);
@@ -794,7 +849,7 @@ export function App() {
   // same signature and therefore do not generate cloud writes.
   useEffect(() => {
     const syncState = tableLayoutSyncRef.current;
-    if (syncState.tenantId !== tenant.id || !syncState.ready || !isCloudTenantUuid(tenant.id)) return;
+    if (syncState.tenantId !== tenant.id || !syncState.ready || !supabaseClient || !isCloudTenantUuid(tenant.id)) return;
     const layout = projectTableLayout(tables);
     const signature = tableLayoutSignature(layout);
     if (signature === syncState.signature) {
@@ -1157,7 +1212,7 @@ export function App() {
       if (snapshotTableList) {
         const snapshotTables = normalizeTablePositions(snapshotTableList as Table[]);
         const syncState = tableLayoutSyncRef.current;
-        const snapshotBase = validateTableLayout(snapshot.tableLayoutBase);
+        const snapshotBase = readSnapshotTableLayout(snapshot);
         let restoredTables = snapshotTables;
         if (syncState.tenantId === tenant.id && syncState.remoteLayout !== null) {
           const resolvedLayout = snapshotBase
@@ -1166,6 +1221,7 @@ export function App() {
           restoredTables = mergeCloudLayoutIntoTables(snapshotTables, resolvedLayout);
         } else if (snapshotBase) {
           offlineSnapshotBaseRef.current = { tenantId: tenant.id, layout: snapshotBase };
+          restoredTables = mergeCloudLayoutIntoTables(snapshotTables, snapshotBase);
         }
         const pendingLayout = readPendingTableLayout(tenant.id);
         if (pendingLayout) {
@@ -1221,6 +1277,12 @@ export function App() {
         timer = window.setTimeout(saveSnapshot, 350);
         return;
       }
+      const offlineBase = offlineSnapshotBaseRef.current?.tenantId === tenant.id
+        ? offlineSnapshotBaseRef.current.layout
+        : null;
+      const tableLayoutBase = syncState.tenantId === tenant.id
+        ? (syncState.remoteLayout ?? offlineBase)
+        : offlineBase;
       void localDB.saveTenantSnapshot({
         tenantId: tenant.id,
         version: 1,
@@ -1228,9 +1290,7 @@ export function App() {
         tenant,
         menuItems,
         tables,
-        ...(syncState.tenantId === tenant.id && syncState.remoteLayout !== null
-          ? { tableLayoutBase: syncState.remoteLayout }
-          : {}),
+        ...(tableLayoutBase !== null ? { tableLayoutBase } : {}),
         staff: isCloudTenantUuid(tenant.id) ? redactEmployeePins(staffList) : staffList,
         kdsOrders
       });

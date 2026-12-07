@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   X, 
   Receipt, 
@@ -148,7 +148,7 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
     confirmLabel?: string;
     cancelLabel?: string;
     type?: 'danger' | 'warning' | 'info';
-    onConfirm: () => void;
+    onConfirm: () => void | Promise<void>;
   }>({
     isOpen: false,
     title: '',
@@ -180,6 +180,7 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
   const [countedSinpeInput, setCountedSinpeInput] = useState<number>(0);
   const [differenceJustification, setDifferenceJustification] = useState<string>('');
   const [closeError, setCloseError] = useState<string | null>(null);
+  const closeSubmissionInFlightRef = useRef(false);
 
   // Multi-Caja Editing and Quick Creation state (must be before any early return)
   const [editingRegisterId, setEditingRegisterId] = useState<string | null>(null);
@@ -412,9 +413,11 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
       message: `Estás a punto de cerrar el turno de ${currentRegisterObj?.name || 'la caja'} y generar el Reporte Z oficial. Se registrará un total en efectivo contado de ₡${countedCashTotal.toLocaleString()} y datáfonos de ₡${totalDataphonesCounted.toLocaleString()}. ¿Deseas proceder?`,
       confirmLabel: 'Sí, cerrar turno',
       type: 'warning',
-      onConfirm: () => {
+      onConfirm: async () => {
+        if (closeSubmissionInFlightRef.current) return;
+        closeSubmissionInFlightRef.current = true;
         try {
-          const { closedShift, zReport } = cashShiftService.closeShift(
+          const { zReport } = await cashShiftService.closeShift(
             countedCashTotal,
             totalDataphonesCounted,
             Number(countedSinpeInput || 0),
@@ -435,9 +438,11 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
             onOpenZReport(zReport);
           }
         } catch (err: any) {
-          setCloseError(err.message || 'Error al cerrar caja.');
+          setCloseError(err.message || 'No se confirmó el cierre en Supabase; el turno permanece abierto.');
           soundService.playErrorBuzz();
           setConfirmConfig(prev => ({ ...prev, isOpen: false }));
+        } finally {
+          closeSubmissionInFlightRef.current = false;
         }
       }
     });
@@ -727,6 +732,12 @@ export const CashShiftModal: React.FC<CashShiftModalProps> = ({
 
         {/* Modal Body */}
         <div className="p-6 overflow-y-auto flex-1">
+          {cashShiftService.getCloudReadError() && (
+            <div role="alert" className="mb-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+              No se pudo verificar el estado del turno en Supabase. Se conserva la última caché local; el turno puede seguir abierto en el servidor.
+              <div className="mt-1 font-mono text-[11px]">{cashShiftService.getCloudReadError()}</div>
+            </div>
+          )}
           
           {/* ======================================================== */}
           {/* STATE A: TAB STATUS WITH NO SHIFT OPEN -> APERTURA FORM  */}

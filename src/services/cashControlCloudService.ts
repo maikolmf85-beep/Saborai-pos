@@ -3,6 +3,7 @@ import { getTenantItem } from './tenantStorage';
 import { isSupabaseConfigured, supabaseClient } from '../lib/supabaseClient';
 import { archiveCashRegisterInCloud, getVisibleCashRegisters } from './cashRegisterDeletion';
 import { requireRestoredSupabaseSession } from './requireSupabaseSession';
+import { persistCashShiftWithClient } from './cashShiftCloudPersistence';
 
 const DEVICE_KEY_STORAGE = 'saborai_cash_control_device_key';
 const MIGRATION_MARKER_PREFIX = 'saborai_cash_control_migration:';
@@ -225,6 +226,22 @@ class CashControlCloudService {
     };
   }
 
+  async persistShift(tenantId: string, shift: CashShift) {
+    if (!supabaseClient) throw new Error('Supabase no está configurado en este dispositivo.');
+    const snapshot = await this.getCloudSnapshot(tenantId);
+    const register = snapshot.registers.find(candidate =>
+      candidate.legacy_id === shift.cashRegisterId || candidate.id === shift.cashRegisterId
+    );
+    if (!register) throw new Error('No se encontró la caja correspondiente al turno en Supabase.');
+    return persistCashShiftWithClient(supabaseClient, {
+      tenantId,
+      register,
+      shift,
+      existingShifts: snapshot.shifts,
+      deviceKey: getOrCreateDeviceKey()
+    });
+  }
+
   toLocalState(snapshot: CashControlCloudSnapshot): LocalCashControlState {
     const branchCodes = new Map(snapshot.branches.map(branch => [branch.id, branch.code]));
     const registers = getVisibleCashRegisters(snapshot.registers).map(register => ({
@@ -320,7 +337,11 @@ class CashControlCloudService {
     );
     [...localActiveShifts, ...localShiftHistory].filter(shift => shift.status === 'OPEN').forEach(shift => {
       const remote = cloud.registers.find(register => register.legacy_id === shift.cashRegisterId);
-      if (remote && openCloudRegisterIds.has(remote.id)) {
+      const sameRemoteShift = remote && cloud.shifts.some(remoteShift =>
+        remoteShift.cash_register_id === remote.id
+        && (remoteShift.legacy_id === shift.id || remoteShift.id === shift.id)
+      );
+      if (remote && openCloudRegisterIds.has(remote.id) && !sameRemoteShift) {
         conflicts.push(`El turno local de "${remote.name}" ya tiene un turno abierto en la nube.`);
       }
     });
@@ -398,46 +419,34 @@ class CashControlCloudService {
         conflicts.push(`Se omitió el turno ${shift.shiftNumber}: no se encontró su caja central.`);
         continue;
       }
-      const status = shift.status === 'OPEN' ? 'OPEN' : shift.status === 'CLOSING' ? 'CLOSED' : shift.status;
-      const existing = cloud.shifts.find(remote => remote.legacy_id === shift.id);
-      if (existing) {
-        skippedExisting += 1;
-        continue;
-      }
-      if (status === 'OPEN' && cloud.shifts.some(remote => remote.cash_register_id === register.id && remote.status === 'OPEN')) {
-        conflicts.push(`Se omitió el turno abierto ${shift.shiftNumber}: la caja "${register.name}" ya tiene un turno abierto en Supabase.`);
-        continue;
-      }
+      try {
+        const persisted = await persistCashShiftWithClient(supabaseClient, {
+          tenantId,
+          register,
+          shift,
+          existingShifts: cloud.shifts,
+          deviceKey
+        });
+        if (persisted.kind === 'inserted') importedShifts += 1;
+        else skippedExisting += 1;
 
-      const result = await supabaseClient.from('pos_cash_shifts').insert({
-        tenant_id: tenantId,
-        branch_id: register.branch_id,
-        cash_register_id: register.id,
-        opened_by: null,
-        closed_by: null,
-        status,
-        opening_float: shift.initialCashFloat || 0,
-        expected_cash: shift.systemSummary?.expectedCashInDrawer || 0,
-        counted_cash: shift.countedCash ?? null,
-        difference: shift.cashDifference ?? null,
-        opened_at: shift.openedAt,
-        closed_at: shift.closedAt || null,
-        notes: shift.notes || null,
-        shift_number: shift.shiftNumber,
-        participants: shift.participants || [],
-        movements: shift.movements || [],
-        system_summary: shift.systemSummary || {},
-        cash_breakdown: shift.cashBreakdown || null,
-        counted_cards: shift.countedCards ?? null,
-        dataphones_breakdown: shift.dataphonesBreakdown || null,
-        counted_sinpe: shift.countedSinpe ?? null,
-        difference_reason: shift.differenceReason || null,
-        z_report_generated: Boolean(shift.zReportGenerated),
-        legacy_id: shift.id,
-        source_device_key: deviceKey
-      }).select('id').single();
-      if (result.error) conflicts.push(`No se pudo importar el turno ${shift.shiftNumber}: ${result.error.message}`);
-      else importedShifts += 1;
+        const existingIndex = cloud.shifts.findIndex(remote => remote.id === persisted.id);
+        const updatedRecord: CloudShift = {
+          ...(existingIndex >= 0 ? cloud.shifts[existingIndex] : {} as CloudShift),
+          id: persisted.id,
+          tenant_id: tenantId,
+          branch_id: register.branch_id,
+          cash_register_id: register.id,
+          status: persisted.status,
+          shift_number: shift.shiftNumber,
+          legacy_id: shift.id
+        };
+        if (existingIndex >= 0) cloud.shifts[existingIndex] = updatedRecord;
+        else cloud.shifts.push(updatedRecord);
+      } catch (error) {
+        const details = error instanceof Error ? error.message : 'error desconocido';
+        conflicts.push(`No se pudo sincronizar el turno ${shift.shiftNumber}: ${details}`);
+      }
     }
 
     const currentLocalId = getTenantItem<string>('current_terminal_id', tenantId);
