@@ -57,7 +57,7 @@ export function getDefaultTableServerName<T extends TableServiceStaffMember>(
   staffList: readonly T[],
   fallback = 'Salonero Encargado'
 ): string {
-  if (currentUser?.active !== false && isTableServiceRole(currentUser?.role) && currentUser.name.trim()) {
+  if (currentUser && currentUser.active !== false && isTableServiceRole(currentUser.role) && currentUser.name.trim()) {
     return currentUser.name.trim();
   }
   return getTableServiceStaff(staffList).find(staff => staff.name.trim())?.name.trim() || fallback;

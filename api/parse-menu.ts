@@ -25,6 +25,16 @@ interface ApiResult {
   body: Record<string, unknown>;
 }
 
+type FetchRequestLike = Pick<Request, 'method' | 'headers' | 'json'>;
+
+function isFetchRequestLike(req: VercelRequest | Request): req is VercelRequest & FetchRequestLike {
+  return 'json' in req
+    && typeof req.json === 'function'
+    && typeof req.method === 'string'
+    && 'get' in req.headers
+    && typeof req.headers.get === 'function';
+}
+
 async function authorizedAdmin(authorization?: string): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
   if (!authorization?.startsWith('Bearer ')) {
     return { ok: false, status: 401, error: 'Inicia sesión para analizar una carta.' };
@@ -46,7 +56,7 @@ async function authorizedAdmin(authorization?: string): Promise<{ ok: true } | {
 
 async function processMenuRequest(body: unknown, authorization?: string): Promise<ApiResult> {
   const auth = await authorizedAdmin(authorization);
-  if (!auth.ok) return { status: auth.status, body: { error: auth.error } };
+  if (auth.ok === false) return { status: auth.status, body: { error: auth.error } };
 
   let upload: ReturnType<typeof normalizeMenuUpload>;
   try {
@@ -120,7 +130,7 @@ async function processMenuRequest(body: unknown, authorization?: string): Promis
   }
 }
 
-export async function POST(req: Request) {
+export async function POST(req: FetchRequestLike) {
   if (req.method !== 'POST') {
     return Response.json({ error: 'Método no permitido. Solo se acepta POST.' }, { status: 405 });
   }
@@ -137,9 +147,10 @@ export async function POST(req: Request) {
 }
 
 export default async function handler(req: VercelRequest | Request, res?: VercelResponse) {
-  if (req instanceof Request || (!res && typeof (req as Request).json === 'function')) {
-    return POST(req as Request);
+  if (req instanceof Request) {
+    return POST(req);
   }
+  if (!res && isFetchRequestLike(req)) return POST(req);
   const vercelReq = req as VercelRequest;
   const vercelRes = res as VercelResponse;
 
