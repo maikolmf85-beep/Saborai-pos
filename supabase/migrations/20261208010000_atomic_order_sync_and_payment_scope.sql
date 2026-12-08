@@ -1,10 +1,12 @@
 -- NUEVA MIGRACIÓN: requiere aprobación expresa de Maikol antes de aplicarse.
 -- Dependencias:
 --   20261017000000_pos_core.sql (pos_orders, pos_order_items, pos_menu_items).
---   20261021010000_offline_sync.sql (operation_id derivado de UPDATE_TABLE/request_id).
 --   20261208000000_atomic_order_payment_validation.sql (sub_account_id,
---     cash_register_id/terminal_id en órdenes, apply_pos_order_payment y su
---     idempotencia). Esta migración debe aplicarse después de esas dependencias.
+--     cash_register_id/terminal_id en órdenes y la RPC original de pagos de 11 argumentos).
+-- Integración runtime: api/offline/sync.ts suministra operation_id desde UPDATE_TABLE;
+--   20261021010000_offline_sync.sql agrega idempotencia de request_id para auditoría,
+--   pero no es una dependencia DDL para crear los objetos de este archivo.
+-- Aplicar después de las dependencias SQL indicadas arriba.
 -- No modifica ni vuelve a aplicar la migración anterior ni altera su historial.
 -- El coordinador debe revisar y aprobar exactamente este archivo antes de
 -- cualquier aplicación en Supabase.
@@ -267,6 +269,7 @@ begin
 end;
 $$;
 
+-- Mantener el cuarto argumento p_account_id (text) en ambas firmas ACL.
 revoke all on function public.apply_pos_order_payment(uuid, text, text, text, jsonb, uuid, uuid, uuid, uuid, uuid, uuid)
   from public, anon, authenticated, service_role;
 grant execute on function public.apply_pos_order_payment(uuid, text, text, text, jsonb, uuid, uuid, uuid, uuid, uuid, uuid)
