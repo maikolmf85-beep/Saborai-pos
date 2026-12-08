@@ -219,6 +219,49 @@ test('login y ajustes usan los valores fiscales confirmados; los clientes de pag
   assert.match(settings, /Redondear total a colones enteros/);
   assert.match(quick, /includeService10: tenant\.includeService10ByDefault/);
   assert.match(quick, /tenant\.roundToInteger === false \? calculatedTaxes\.total : Math\.round/);
-  assert.doesNotMatch(billing.slice(billing.indexOf('onRegisterPayment?:')), /simplified: boolean|includeService10: boolean|roundToInteger: boolean/);
+  const billingProps = billing.slice(billing.indexOf('interface BillingHaciendaProps'), billing.indexOf('export const BillingHacienda'));
+  assert.match(billingProps, /onRegisterPayment:/);
+  assert.doesNotMatch(billingProps, /onRegisterPayment\?:/);
+  assert.doesNotMatch(billingProps, /simplified: boolean|includeService10: boolean|roundToInteger: boolean/);
   assert.doesNotMatch(cloudService, /simplified: sale\.|includeService10: sale\.|roundToInteger: sale\./);
+});
+
+test('UPDATE_TABLE reemplaza partidas con una RPC atómica e idempotente, no con delete/insert separados', async () => {
+  const api = await source('../api/offline/sync.ts');
+  const migration = await source('../supabase/migrations/20261208010000_atomic_order_sync_and_payment_scope.sql');
+  const syncTable = api.slice(api.indexOf('async function syncTable('), api.indexOf('async function syncEmployeeCredit('));
+  const replaceFunction = migration.slice(
+    migration.indexOf('create or replace function public.replace_pos_order_items_atomic('),
+    migration.indexOf('revoke all on function public.replace_pos_order_items_atomic(')
+  );
+
+  assert.match(syncTable, /rpc\('replace_pos_order_items_atomic'/);
+  assert.match(syncTable, /p_operation_id: operationId/);
+  assert.doesNotMatch(syncTable, /\.from\('pos_order_items'\)\s*\.(?:delete|insert)/);
+  assert.match(replaceFunction, /where o\.id = p_order_id\s+and o\.tenant_id = p_tenant_id\s+for update/i);
+  assert.match(replaceFunction, /delete from public\.pos_order_items[\s\S]*?insert into public\.pos_order_items/i);
+  assert.match(replaceFunction, /pos_order_item_sync_operations/);
+  assert.match(replaceFunction, /payload_fingerprint/);
+  assert.match(migration, /grant execute on function public\.replace_pos_order_items_atomic\(uuid, uuid, text, jsonb\)\s+to service_role/i);
+});
+
+test('la RPC de pagos rechaza cualquier scope efectivo distinto del guardado en la orden', async () => {
+  const migration = await source('../supabase/migrations/20261208010000_atomic_order_sync_and_payment_scope.sql');
+  const paymentRpc = migration.slice(migration.indexOf('create or replace function public.apply_pos_order_payment('));
+  for (const field of ['branch_id', 'cash_register_id', 'cash_shift_id', 'terminal_id']) {
+    assert.match(
+      paymentRpc,
+      new RegExp(`coalesce\\(p_${field}, v_order\\.${field}\\) is distinct from v_order\\.${field}`, 'i')
+    );
+  }
+  assert.match(paymentRpc, /from public\.pos_orders[\s\S]*?for update/i);
+  assert.match(paymentRpc, /return public\.apply_pos_order_payment_legacy_scope_validation\(/i);
+});
+
+test('caja rápida comparte el mismo orderNumber entre la llamada server-side y el estado local', async () => {
+  const billing = await source('../src/components/BillingHacienda.tsx');
+  const emit = billing.slice(billing.indexOf('const handleEmitToHacienda'), billing.indexOf('const handleRetryEmission'));
+  assert.match(emit, /const orderNumber = selectedTable\?\.activeOrder\?\.orderNumber \|\| `ORD-\$\{Date\.now\(\)\}`/);
+  assert.equal((emit.match(/orderNumber,/g) || []).length, 2);
+  assert.doesNotMatch(billing, /ORD-8921/);
 });

@@ -1794,7 +1794,6 @@ export function App() {
         message: 'El pago quedó guardado en este dispositivo, pero no se confirmó en la nube. Revisa la conexión antes de volver a cobrar o usar otra terminal.',
         timestamp: new Date()
       });
-      if (!localDB.isOnline()) return;
     }
 
     await employeeCreditService.refreshLedger(tenant.id).catch(error => console.warn('[Employee Credit] No se pudo actualizar la vista local:', error));

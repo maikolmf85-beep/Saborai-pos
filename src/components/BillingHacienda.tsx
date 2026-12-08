@@ -41,7 +41,7 @@ interface BillingHaciendaProps {
   selectedTable?: Table | null;
   onEmitInvoice?: (invoice: ElectronicInvoiceCR) => void;
   onSaveTable?: (updatedTable: Table) => void | Promise<unknown>;
-  onRegisterPayment?: (payload: {
+  onRegisterPayment: (payload: {
     table: Table;
     invoice: ElectronicInvoiceCR;
     paymentMethod: '01-Efectivo' | '02-Tarjeta' | '03-SINPE_Movil' | '04-Credito';
@@ -285,11 +285,12 @@ Medio de Pago: ${paymentMethod}
     setSubAccounts(updatedSubs);
 
     if (onSaveTable && selectedTable) {
+      const orderNumber = selectedTable.activeOrder?.orderNumber || `ORD-${Date.now()}`;
       onSaveTable({
         ...selectedTable,
         activeOrder: {
           ...(selectedTable.activeOrder || {}),
-          orderNumber: selectedTable.activeOrder?.orderNumber || 'ORD-8921',
+          orderNumber,
           server: effectiveServerName,
           openedAt: selectedTable.activeOrder?.openedAt || 'Ahora',
           subAccounts: updatedSubs,
@@ -339,11 +340,12 @@ Medio de Pago: ${paymentMethod}
 
     // Save back to table state
     if (onSaveTable && selectedTable) {
+      const orderNumber = selectedTable.activeOrder?.orderNumber || `ORD-${Date.now()}`;
       onSaveTable({
         ...selectedTable,
         activeOrder: {
           ...(selectedTable.activeOrder || {}),
-          orderNumber: selectedTable.activeOrder?.orderNumber || 'ORD-8921',
+          orderNumber,
           server: effectiveServerName,
           openedAt: selectedTable.activeOrder?.openedAt || 'Ahora',
           subAccounts,
@@ -537,13 +539,14 @@ Medio de Pago: ${paymentMethod}
       id: 'tbl_caja_rapida', number: 0, name: 'Venta Directa / Caja', zone: 'Caja',
       seats: 1, shape: 'square', status: 'AVAILABLE', x: 0, y: 0
     };
+    const orderNumber = selectedTable?.activeOrder?.orderNumber || `ORD-${Date.now()}`;
     const closesLocally = isPayingAll || remainingItems.length === 0;
     const cloudTable: Table = {
       ...effectiveTable,
       status: 'OCCUPIED',
       activeOrder: {
         ...(selectedTable?.activeOrder || {}),
-        orderNumber: selectedTable?.activeOrder?.orderNumber || `ORD-${Date.now()}`,
+        orderNumber,
         server: effectiveServerName,
         openedAt: selectedTable?.activeOrder?.openedAt || new Date().toISOString(),
         subAccounts,
@@ -553,7 +556,7 @@ Medio de Pago: ${paymentMethod}
 
     let serverResult: OrderPaymentServerResult;
     try {
-      serverResult = await onRegisterPayment?.({
+      serverResult = await onRegisterPayment({
         table: cloudTable,
         invoice: finalInvoice,
         paymentMethod,
@@ -589,7 +592,7 @@ Medio de Pago: ${paymentMethod}
           status: 'OCCUPIED',
           activeOrder: {
             ...(selectedTable?.activeOrder || {}),
-            orderNumber: selectedTable?.activeOrder?.orderNumber || 'ORD-8921',
+            orderNumber,
             server: effectiveServerName,
             openedAt: selectedTable?.activeOrder?.openedAt || 'Ahora',
             subAccounts,

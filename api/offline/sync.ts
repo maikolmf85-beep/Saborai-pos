@@ -112,11 +112,11 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
 
     const items = Array.isArray(activeOrder.items) ? activeOrder.items : [];
     if (items.length > 0) {
-      const externalIds = items.map((item: any) => typeof item?.id === 'string' ? item.id.trim() : '');
+      const externalIds: string[] = items.map((item: any) => typeof item?.id === 'string' ? item.id.trim() : '');
       if (externalIds.some((id: string) => !id || id.length > 160)) {
         throw new Error('Una partida de la orden no tiene un identificador de menú válido.');
       }
-      const uniqueIds = Array.from(new Set(externalIds));
+      const uniqueIds = Array.from(new Set<string>(externalIds));
       const catalogResult = await supabaseAdmin
         .from('pos_menu_items')
         .select('id, external_id, name, price, tax_rate, modifiers, station')
@@ -124,7 +124,7 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
         .is('branch_id', null)
         .in('external_id', uniqueIds);
       if (catalogResult.error) throw new Error('No se pudo verificar el catálogo fiscal del restaurante.');
-      const catalogByExternalId = new Map((catalogResult.data || []).map((row: any) => [String(row.external_id), row]));
+      const catalogByExternalId = new Map<string, any>((catalogResult.data || []).map((row: any) => [String(row.external_id), row] as [string, any]));
       if (uniqueIds.some(id => !catalogByExternalId.has(id))) {
         throw new Error('El artículo no está en el catálogo fiscal del servidor. Inicie sesión como administrador para sincronizar el menú y vuelva a intentar.');
       }
@@ -208,12 +208,6 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
         .eq('id', orderId)
         .eq('tenant_id', tenantId);
       if (updateResult.error) throw new Error('No se pudo actualizar la orden en la nube.');
-      const deleteItemsResult = await supabaseAdmin
-        .from('pos_order_items')
-        .delete()
-        .eq('order_id', orderId)
-        .eq('tenant_id', tenantId);
-      if (deleteItemsResult.error) throw new Error('No se pudieron actualizar los artículos de la orden.');
     } else {
       const orderResult = await supabaseAdmin
         .from('pos_orders')
@@ -241,10 +235,8 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
       orderId = orderResult.data.id;
 
     }
-    if (trustedOrderItems.length > 0) {
-      const itemRows = trustedOrderItems.map(({ item, catalogItem, unitPrice, taxRate, selectedModifiers }) => ({
-        tenant_id: tenantId,
-        order_id: orderId,
+    if (!orderId) throw new Error('No se pudo confirmar la orden antes de sincronizar sus artículos.');
+    const itemRows = trustedOrderItems.map(({ item, catalogItem, unitPrice, taxRate, selectedModifiers }) => ({
         menu_item_id: catalogItem.id,
         name_snapshot: String(catalogItem.name || 'Producto').slice(0, 200),
         quantity: Math.max(0.001, safeNumber(item.quantity, 1)),
@@ -256,9 +248,18 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
         station: catalogItem.station === 'Bar' ? 'Bar' : catalogItem.station === 'Postres' ? 'Postres' : 'Cocina',
         kds_status: item.kdsStatus === 'IN_PREPARATION' || item.kdsStatus === 'READY' || item.kdsStatus === 'SERVED'
           ? item.kdsStatus : 'PENDING'
-      }));
-      const itemResult = await supabaseAdmin.from('pos_order_items').insert(itemRows);
-      if (itemResult.error) throw new Error('No se pudieron guardar los artículos de la orden.');
+    }));
+    const { data: replaceResult, error: replaceError } = await supabaseAdmin.rpc('replace_pos_order_items_atomic', {
+      p_tenant_id: tenantId,
+      p_order_id: orderId,
+      p_operation_id: operationId,
+      p_items: itemRows
+    });
+    if (replaceError || !replaceResult || typeof replaceResult !== 'object'
+      || Array.isArray(replaceResult)
+      || replaceResult.orderId !== orderId
+      || replaceResult.itemCount !== itemRows.length) {
+      throw new Error(replaceError?.message || 'No se pudieron confirmar las partidas sincronizadas de forma atómica.');
     }
   }
 

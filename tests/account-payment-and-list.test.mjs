@@ -39,7 +39,7 @@ test('QuickPaymentModal exige validación online y propaga el estado de cierre d
 
 test('BillingHacienda confirma el pago en servidor antes de cambiar la mesa local', async () => {
   const billing = await source('../src/components/BillingHacienda.tsx');
-  const paymentIndex = billing.indexOf('await onRegisterPayment?.({');
+  const paymentIndex = billing.indexOf('await onRegisterPayment({');
   const tableSaveIndex = billing.indexOf('await onSaveTable(updatedTable)');
 
   assert.notEqual(paymentIndex, -1);
