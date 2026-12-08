@@ -1603,8 +1603,13 @@ export function App() {
     setActiveTab('billing');
   };
 
-  const handleRegisterPayment = (sale: SaleCloudPayload) => {
+  const handleRegisterPayment = async (sale: SaleCloudPayload): Promise<void> => {
     const paymentOperationId = salePaymentOperationId(tenant.id, sale);
+    const orderNumber = sale.table.activeOrder?.orderNumber;
+    const operationPrefix = `sale:${tenant.id}:${sale.invoice.clave50Digitos || orderNumber}`;
+    const tableOperationId = `${operationPrefix}:order`;
+    const inventoryOperationId = `${operationPrefix}:inventory`;
+    const invoiceOperationId = `${operationPrefix}:invoice`;
     const executiveEmployeeId = sale.table.activeOrder?.executiveEmployeeId;
     const employeeCredit = sale.paymentMethod === '04-Credito' && executiveEmployeeId
       ? {
@@ -1650,21 +1655,27 @@ export function App() {
       });
     }
 
-    if (localDB.isOnline()) {
-      void posCloudService.syncSale(tenant.id, sale).then(() => {
-        void employeeCreditService.refreshLedger(tenant.id).catch(error => console.warn('[Employee Credit] No se pudo actualizar la vista local:', error));
-      }).catch(async error => {
-        console.warn('[POS Cloud] Venta en cola después de fallo de red:', error);
-        await localDB.enqueueOfflineAction('PAYMENT', paymentPayload, 'Pago pendiente de sincronización', tenant.id);
-        await localDB.enqueueOfflineAction('DEDUCT_INVENTORY', inventoryPayload, 'Inventario pendiente de sincronización', tenant.id);
-        await localDB.enqueueOfflineAction('EMIT_INVOICE', invoicePayload, 'Factura pendiente de sincronización', tenant.id);
+    await localDB.enqueueOfflineAction('UPDATE_TABLE', sale.table, `Mesa ${sale.table.name}: orden preparada para el pago`, tenant.id, tableOperationId);
+    await localDB.enqueueOfflineAction('PAYMENT', paymentPayload, 'Pago y cierre guardados para sincronización', tenant.id, paymentOperationId);
+    await localDB.enqueueOfflineAction('DEDUCT_INVENTORY', inventoryPayload, 'Descuento de inventario guardado para sincronización', tenant.id, inventoryOperationId);
+    await localDB.enqueueOfflineAction('EMIT_INVOICE', invoicePayload, 'Factura guardada para sincronización', tenant.id, invoiceOperationId);
+
+    if (localDB.isOnline()) await localDB.syncAllPending(tenant.id);
+
+    const saleOperationIds = new Set([tableOperationId, paymentOperationId, inventoryOperationId, invoiceOperationId]);
+    const pendingSaleOperations = (await localDB.getPendingItems(tenant.id)).filter(item => saleOperationIds.has(item.id));
+    if (pendingSaleOperations.length > 0) {
+      addNotification({
+        id: `payment_sync_pending_${paymentOperationId}`,
+        type: 'SYNC_ERROR',
+        title: 'Pago guardado; cierre pendiente de sincronización',
+        message: 'El pago quedó guardado en este dispositivo, pero no se confirmó en la nube. Revisa la conexión antes de volver a cobrar o usar otra terminal.',
+        timestamp: new Date()
       });
       return;
     }
 
-    void localDB.enqueueOfflineAction('PAYMENT', paymentPayload, 'Pago guardado sin conexión', tenant.id);
-    void localDB.enqueueOfflineAction('DEDUCT_INVENTORY', inventoryPayload, 'Inventario guardado sin conexión', tenant.id);
-    void localDB.enqueueOfflineAction('EMIT_INVOICE', invoicePayload, 'Factura guardada sin conexión', tenant.id);
+    await employeeCreditService.refreshLedger(tenant.id).catch(error => console.warn('[Employee Credit] No se pudo actualizar la vista local:', error));
   };
 
   const handleSaveOrder = async (tableToSave: Table): Promise<Table> => {

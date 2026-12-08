@@ -31,11 +31,19 @@ export interface OfflineSyncQueueItem {
   description: string;
 }
 
+const SYNC_ACTION_PRIORITY: Record<OfflineSyncQueueItem['action'], number> = {
+  CREATE_ORDER: 0,
+  UPDATE_TABLE: 1,
+  PAYMENT: 2,
+  DEDUCT_INVENTORY: 3,
+  EMIT_INVOICE: 4
+};
+
 export function filterPendingItemsForTenant(items: OfflineSyncQueueItem[], tenantId: string): OfflineSyncQueueItem[] {
   if (!tenantId) return [];
   return items
     .filter(item => item.tenantId === tenantId && item.status !== 'SYNCED' && !item.synced)
-    .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+    .sort((a, b) => a.timestamp.localeCompare(b.timestamp) || SYNC_ACTION_PRIORITY[a.action] - SYNC_ACTION_PRIORITY[b.action]);
 }
 
 export class SaboraiLocalDB {

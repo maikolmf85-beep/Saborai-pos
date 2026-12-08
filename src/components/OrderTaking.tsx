@@ -1150,7 +1150,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
             </div>
 
             {/* Order Items List */}
-            <div className="divide-y divide-stone-100 max-h-[380px] overflow-y-auto pr-1 mt-2">
+            <div className="flex-1 min-h-0 divide-y divide-stone-100 overflow-y-auto pr-1 mt-2">
               {currentOrderItems.filter(i => i.subAccountId === selectedSubAccount).length === 0 ? (
                 <div className="py-16 text-center text-stone-400 space-y-2">
                   <p className="text-sm font-semibold">No hay platillos en esta cuenta</p>

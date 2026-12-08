@@ -22,6 +22,7 @@ import { getTenantItem } from '../services/tenantStorage';
 import { buildInvoiceEffectOperationId, calculateHaciendaTotals } from '../services/haciendaRules';
 import { localDB } from '../services/db';
 import { PosNotification } from './NotificationToast';
+import { isWholeOrderPayment } from '../services/paymentOrder';
 
 interface QuickPaymentModalProps {
   isOpen: boolean;
@@ -84,6 +85,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
   const items: TableItem[] = subAccountId === 'ALL'
     ? rawItems
     : rawItems.filter(i => (i.subAccountId || 1) === subAccountId);
+  const closesWholeOrder = isWholeOrderPayment(subAccountId, rawItems, items);
 
   const isSimplified = tenant.taxRegime === 'SIMPLIFIED';
   const subtotalBeforeTax = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
@@ -384,38 +386,43 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
       quantity: item.quantity
     }));
 
-    // Se registra como PENDING en el backend; nunca se marca como autorizado desde el cliente.
-    void localDB.enqueueOfflineAction(
-      'UPDATE_TABLE',
-      table,
-      `Mesa ${table.name}: preparar orden antes de registrar el pago`,
-      tenant.id,
-      buildInvoiceEffectOperationId(tenant.id, generatedClave, 'UPDATE_TABLE')
-    ).then(() => localDB.enqueueOfflineAction(
-      'PAYMENT',
-      {
-        orderNumber: table.activeOrder?.orderNumber,
-        tableNumber: table.number,
-        payments: paymentRows,
-        total,
-        currency: 'CRC',
-        occurredAt: emissionDate.toISOString()
-      },
-      `Pago pendiente de confirmación para ${table.name || 'Mesa'}`,
-      tenant.id,
-      buildInvoiceEffectOperationId(tenant.id, generatedClave, 'PAYMENT')
-    )).then(() => localDB.enqueueOfflineAction(
-      'DEDUCT_INVENTORY',
-      {
-        orderNumber: table.activeOrder?.orderNumber,
-        items: inventoryItems,
-        occurredAt: emissionDate.toISOString()
-      },
-      `Inventario pendiente de descuento para ${table.name || 'Mesa'}`,
-      tenant.id,
-      buildInvoiceEffectOperationId(tenant.id, generatedClave, 'DEDUCT_INVENTORY')
-    )).then(() => shouldQueueInvoice
-      ? localDB.enqueueOfflineAction(
+    // Persistir primero el cierre del pago; la sincronización de red no debe impedir que F5 recupere la operación.
+    try {
+      await localDB.enqueueOfflineAction(
+        'UPDATE_TABLE',
+        table,
+        `Mesa ${table.name}: preparar orden antes de registrar el pago`,
+        tenant.id,
+        buildInvoiceEffectOperationId(tenant.id, generatedClave, 'UPDATE_TABLE')
+      );
+      await localDB.enqueueOfflineAction(
+        'PAYMENT',
+        {
+          orderNumber: table.activeOrder?.orderNumber,
+          closeOrder: closesWholeOrder,
+          tableNumber: table.number,
+          payments: paymentRows,
+          total,
+          currency: 'CRC',
+          occurredAt: emissionDate.toISOString()
+        },
+        `Pago pendiente de confirmación para ${table.name || 'Mesa'}`,
+        tenant.id,
+        buildInvoiceEffectOperationId(tenant.id, generatedClave, 'PAYMENT')
+      );
+      await localDB.enqueueOfflineAction(
+        'DEDUCT_INVENTORY',
+        {
+          orderNumber: table.activeOrder?.orderNumber,
+          items: inventoryItems,
+          occurredAt: emissionDate.toISOString()
+        },
+        `Inventario pendiente de descuento para ${table.name || 'Mesa'}`,
+        tenant.id,
+        buildInvoiceEffectOperationId(tenant.id, generatedClave, 'DEDUCT_INVENTORY')
+      );
+      if (shouldQueueInvoice) {
+        await localDB.enqueueOfflineAction(
           'EMIT_INVOICE',
           {
             orderNumber: table.activeOrder?.orderNumber,
@@ -430,10 +437,21 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
           `Comprobante pendiente para ${table.name || 'Mesa'}`,
           tenant.id,
           buildInvoiceEffectOperationId(tenant.id, generatedClave, 'EMIT_INVOICE')
-        )
-      : Promise.resolve()
-    ).then(() => localDB.syncAllPending(tenant.id));
-    
+        );
+      }
+      if (localDB.isOnline()) {
+        void localDB.syncAllPending(tenant.id).catch(error => console.warn('[POS Cloud] No se pudo iniciar la sincronización del cobro:', error));
+      }
+    } catch (error) {
+      onNotify?.({
+        id: `quick_payment_queue_error_${generatedClave}`,
+        type: 'SYNC_ERROR',
+        title: 'No se pudo respaldar el pago',
+        message: error instanceof Error ? error.message : 'El cobro se procesó, pero no se pudo guardar su sincronización. Verifica el estado antes de volver a cobrar.',
+        timestamp: new Date()
+      });
+    }
+
     if (emitToHacienda && !isSimplified) {
       const xml = generateHaciendaXmlV44(invoiceObj, tenant);
       invoiceObj.xmlContent = xml;

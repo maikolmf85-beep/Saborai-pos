@@ -39,7 +39,7 @@ interface BillingHaciendaProps {
   currentUser?: UserProfile | null;
   selectedTable?: Table | null;
   onEmitInvoice?: (invoice: ElectronicInvoiceCR) => void;
-  onSaveTable?: (updatedTable: Table) => void;
+  onSaveTable?: (updatedTable: Table) => void | Promise<unknown>;
   onRegisterPayment?: (payload: {
     table: Table;
     invoice: ElectronicInvoiceCR;
@@ -47,7 +47,7 @@ interface BillingHaciendaProps {
     total: number;
     closeOrder: boolean;
     items: Array<{ name: string; quantity: number; menuItemId?: string }>;
-  }) => void;
+  }) => void | Promise<void>;
   onOpenCashShift?: (initialTab?: 'status' | 'close') => void;
   onOpenHaciendaHistory?: () => void;
   onNotify?: (notif: PosNotification) => void;
@@ -636,7 +636,7 @@ Medio de Pago: ${paymentMethod}
     }
 
     if (onSaveTable && selectedTable) {
-      onSaveTable(updatedTable);
+      await onSaveTable(updatedTable);
     }
 
     const cloudTable: Table = {
@@ -650,7 +650,7 @@ Medio de Pago: ${paymentMethod}
         items: updatedTable.activeOrder?.items || activeItems
       }
     };
-    onRegisterPayment?.({
+    await onRegisterPayment?.({
       table: cloudTable,
       invoice: finalInvoice,
       paymentMethod,
