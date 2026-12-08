@@ -27,21 +27,31 @@ test('el pago parcial de una subcuenta no cierra la orden que aún tiene product
   assert.equal(isWholeOrderPayment(1, orderItems, []), false);
 });
 
-test('QuickPaymentModal persiste el indicador de cierre junto con el pago', async () => {
+test('QuickPaymentModal exige validación online y propaga el estado de cierre del servidor', async () => {
   const quickPayment = await source('../src/components/QuickPaymentModal.tsx');
 
   assert.match(quickPayment, /isWholeOrderPayment\(subAccountId, rawItems, items\)/);
   assert.match(quickPayment, /closeOrder:\s*closesWholeOrder/);
+  assert.match(quickPayment, /Pago requiere validación en línea/);
+  assert.match(quickPayment, /paymentServerClosedOrder/);
+  assert.match(quickPayment, /onPaymentComplete\(methodSummary, total, serverClosedOrder\)/);
 });
 
-test('BillingHacienda espera el guardado de mesa antes de registrar el pago', async () => {
+test('BillingHacienda confirma el pago en servidor antes de cambiar la mesa local', async () => {
   const billing = await source('../src/components/BillingHacienda.tsx');
+  const paymentIndex = billing.indexOf('await onRegisterPayment?.({');
   const tableSaveIndex = billing.indexOf('await onSaveTable(updatedTable)');
-  const paymentIndex = billing.indexOf('await onRegisterPayment?.({', tableSaveIndex);
 
-  assert.notEqual(tableSaveIndex, -1);
   assert.notEqual(paymentIndex, -1);
-  assert.ok(paymentIndex > tableSaveIndex);
+  assert.notEqual(tableSaveIndex, -1);
+  assert.ok(paymentIndex < tableSaveIndex);
+  assert.match(billing, /serverResult\.orderClosed/);
+});
+
+test('OrderTaking mantiene la mesa abierta si la respuesta server-side dice que queda saldo', async () => {
+  const orderTaking = await source('../src/components/OrderTaking.tsx');
+  assert.match(orderTaking, /serverOrderClosed: boolean/);
+  assert.match(orderTaking, /if \(serverOrderClosed\)/);
 });
 
 test('App espera la sincronización del pago o su almacenamiento en cola', async () => {

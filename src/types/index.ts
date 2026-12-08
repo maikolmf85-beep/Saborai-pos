@@ -39,6 +39,7 @@ export interface TenantInfo {
   monthlyFee: number;
   taxRegime?: TaxRegime;
   includeService10ByDefault?: boolean;
+  roundToInteger?: boolean;
   zones?: string[]; // Dynamic zones for the tenant
   menuCategories?: string[]; // Custom dynamic categories for menu items
   onboardingCompleted?: boolean;

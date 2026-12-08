@@ -83,6 +83,9 @@ function buildDemoSession(email: string, restaurantName = 'Mi Restaurante Demo')
     status: 'ACTIVE',
     currency: 'CRC',
     monthlyFee: 39900,
+    taxRegime: 'TRADITIONAL',
+    includeService10ByDefault: true,
+    roundToInteger: true,
   };
   return { user, tenant };
 }
@@ -174,7 +177,12 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
           status: regData.tenant.status,
           currency: regData.tenant.currency,
           monthlyFee: regData.tenant.monthly_fee || 39900,
-          onboardingCompleted: regData.tenant.onboarding_completed ?? false
+          onboardingCompleted: regData.tenant.onboarding_completed ?? false,
+          taxRegime: regData.tenant.tax_regime || 'TRADITIONAL',
+          includeService10ByDefault: typeof regData.tenant.include_service10_by_default === 'boolean'
+            ? regData.tenant.include_service10_by_default : true,
+          roundToInteger: typeof regData.tenant.round_to_integer === 'boolean'
+            ? regData.tenant.round_to_integer : true
         };
 
         notionService.recordUserRegistration(user, tenantObj).catch(() => {});
@@ -281,7 +289,12 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
         status: regData.tenant.status,
         currency: regData.tenant.currency || 'CRC',
         monthlyFee: regData.tenant.monthly_fee || 39900,
-        onboardingCompleted: regData.tenant.onboarding_completed ?? false
+        onboardingCompleted: regData.tenant.onboarding_completed ?? false,
+        taxRegime: regData.tenant.tax_regime || 'TRADITIONAL',
+        includeService10ByDefault: typeof regData.tenant.include_service10_by_default === 'boolean'
+          ? regData.tenant.include_service10_by_default : true,
+        roundToInteger: typeof regData.tenant.round_to_integer === 'boolean'
+          ? regData.tenant.round_to_integer : true
       };
       const sub: SaboraiSubscription = {
         mode: 'TRIAL',
@@ -349,7 +362,12 @@ export const WelcomeGate: React.FC<WelcomeGateProps> = ({ onSubscriptionActivate
         status: data.tenant.status,
         currency: data.tenant.currency,
         monthlyFee: data.tenant.monthly_fee || 39900,
-        onboardingCompleted: data.tenant.onboarding_completed ?? false
+        onboardingCompleted: data.tenant.onboarding_completed ?? false,
+        taxRegime: data.tenant.tax_regime || 'TRADITIONAL',
+        includeService10ByDefault: typeof data.tenant.include_service10_by_default === 'boolean'
+          ? data.tenant.include_service10_by_default : true,
+        roundToInteger: typeof data.tenant.round_to_integer === 'boolean'
+          ? data.tenant.round_to_integer : true
       };
 
       // Credenciales correctas ✅

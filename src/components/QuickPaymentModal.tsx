@@ -22,7 +22,7 @@ import { getTenantItem } from '../services/tenantStorage';
 import { buildInvoiceEffectOperationId, calculateHaciendaTotals } from '../services/haciendaRules';
 import { localDB } from '../services/db';
 import { PosNotification } from './NotificationToast';
-import { isWholeOrderPayment } from '../services/paymentOrder';
+import { buildOrderPaymentOperationId, isWholeOrderPayment } from '../services/paymentOrder';
 
 interface QuickPaymentModalProps {
   isOpen: boolean;
@@ -31,7 +31,7 @@ interface QuickPaymentModalProps {
   tenant: TenantInfo;
   subAccountId?: number | 'ALL';
   dinerName?: string;
-  onPaymentComplete: (method: string, amount: number) => void | Promise<void>;
+  onPaymentComplete: (method: string, amount: number, serverOrderClosed: boolean) => void | Promise<void>;
   onNotify?: (notif: PosNotification) => void;
   staffList?: UserProfile[];
 }
@@ -77,6 +77,8 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
   const [isFinalizing, setIsFinalizing] = useState(false);
   const [finalizeError, setFinalizeError] = useState('');
   const [showReceiptView, setShowReceiptView] = useState(false);
+  const [paymentSynced, setPaymentSynced] = useState(false);
+  const [paymentServerClosedOrder, setPaymentServerClosedOrder] = useState<boolean | null>(null);
   const [clave50Digitos, setClave50Digitos] = useState('');
   const [generatedXml, setGeneratedXml] = useState('');
   const [consecutivo, setConsecutivo] = useState('');
@@ -88,10 +90,9 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
   const closesWholeOrder = isWholeOrderPayment(subAccountId, rawItems, items);
 
   const isSimplified = tenant.taxRegime === 'SIMPLIFIED';
-  const subtotalBeforeTax = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
   const calculatedTaxes = calculateHaciendaTotals(items, {
     simplified: isSimplified,
-    service10Amount: Math.round(subtotalBeforeTax * 0.10)
+    includeService10: tenant.includeService10ByDefault ?? true
   });
   const subtotal = calculatedTaxes.subtotal;
   const ivaTotal = calculatedTaxes.taxTotal;
@@ -100,7 +101,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
   const iva2 = calculatedTaxes.taxByRate['0.02'] || 0;
   const iva1 = calculatedTaxes.taxByRate['0.01'] || 0;
   const servicio10 = calculatedTaxes.service10;
-  const total = Math.round(calculatedTaxes.total);
+  const total = tenant.roundToInteger === false ? calculatedTaxes.total : Math.round(calculatedTaxes.total);
 
   // Opción de emitir a Hacienda (DGT) o solo ticket interno de caja
   const [emitToHacienda, setEmitToHacienda] = useState<boolean>(() => {
@@ -132,6 +133,8 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
       setMixedCard(0);
       setMixedSinpe(0);
       setShowReceiptView(false);
+      setPaymentSynced(false);
+      setPaymentServerClosedOrder(null);
       setIsProcessing(false);
       processingLockRef.current = false;
       setGeneratedXml('');
@@ -211,7 +214,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
       }
       return true;
     } else {
-      return mixedTotalAssigned >= total;
+      return Math.round(mixedTotalAssigned * 100) === Math.round(total * 100);
     }
   };
 
@@ -221,25 +224,12 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
     if (!canSubmit()) return;
 
     const isOffline = !localDB.isOnline();
-    const includesExternallyVerifiedMethod = paymentMode === 'single'
-      ? singleMethod === 'Tarjeta' || singleMethod === 'SINPE Móvil'
-      : mixedCard > 0 || mixedSinpe > 0;
-    if (isOffline && includesExternallyVerifiedMethod) {
+    if (isOffline) {
       onNotify?.({
         id: `offline_payment_blocked_${Date.now()}`,
         type: 'HACIENDA_UPDATE',
-        title: 'Pago requiere conexión',
-        message: 'No se puede confirmar Tarjeta o SINPE Móvil sin conexión. Usa efectivo o restablece Internet.',
-        timestamp: new Date()
-      });
-      return;
-    }
-    if (isOffline && emitToHacienda && !isSimplified) {
-      onNotify?.({
-        id: `offline_invoice_blocked_${Date.now()}`,
-        type: 'HACIENDA_UPDATE',
-        title: 'Facturación electrónica pausada',
-        message: 'La emisión oficial a Hacienda requiere conexión. Desactiva la emisión para generar un ticket local.',
+        title: 'Pago requiere validación en línea',
+        message: 'Conecta el POS para verificar el saldo en el servidor antes de registrar el pago o cerrar la orden.',
         timestamp: new Date()
       });
       return;
@@ -290,7 +280,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
     setClave50Digitos(generatedClave);
     setConsecutivo(generatedConsecutivo);
 
-    // Record into active cash shift of the current register
+    // Prepare the local cash-shift breakdown; record it only after payment validation.
     let cashAmt = 0;
     let cardAmt = 0;
     let sinpeAmt = 0;
@@ -309,18 +299,6 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         sinpeAmt = mixedSinpe;
       }
 
-      cashShiftService.recordSalePayment({
-        cashAmount: cashAmt,
-        cardAmount: cardAmt,
-        sinpeAmount: sinpeAmt,
-        subtotal,
-        tax: ivaTotal,
-        service10: servicio10,
-        registerId: currentRegister.id,
-        tenantId: tenant.id,
-        actor: staffList.find(staff => staff.id === selectedEmployeeId) || staffList[0],
-        reference: generatedClave
-      });
     }
 
     // Hacienda Simulation Integration
@@ -380,13 +358,18 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         ].filter(payment => payment.amount > 0);
 
     const shouldQueueInvoice = isOffline || isSimplified || !emitToHacienda;
+    const paymentOperationId = buildOrderPaymentOperationId(
+      tenant.id,
+      table.activeOrder?.orderNumber || '',
+      subAccountId
+    );
     const inventoryItems = items.map(item => ({
       menuItemId: item.id,
       name: item.name,
       quantity: item.quantity
     }));
 
-    // Persistir primero el cierre del pago; la sincronización de red no debe impedir que F5 recupere la operación.
+    // Persist first, then require the server's atomic balance check before any local close-side effects.
     try {
       await localDB.enqueueOfflineAction(
         'UPDATE_TABLE',
@@ -400,6 +383,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         {
           orderNumber: table.activeOrder?.orderNumber,
           closeOrder: closesWholeOrder,
+          accountId: subAccountId === 'ALL' ? 'ALL' : String(subAccountId),
           tableNumber: table.number,
           payments: paymentRows,
           total,
@@ -408,15 +392,77 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         },
         `Pago pendiente de confirmación para ${table.name || 'Mesa'}`,
         tenant.id,
-        buildInvoiceEffectOperationId(tenant.id, generatedClave, 'PAYMENT')
+        paymentOperationId
       );
+    } catch (error) {
+      onNotify?.({
+        id: `quick_payment_queue_error_${generatedClave}`,
+        type: 'SYNC_ERROR',
+        title: 'No se pudo respaldar el pago',
+        message: error instanceof Error ? error.message : 'No se pudo guardar el pago. Verifica el estado antes de volver a cobrar.',
+        timestamp: new Date()
+      });
+      setIsProcessing(false);
+      processingLockRef.current = false;
+      return;
+    }
+
+    let confirmedByServer = false;
+    let serverClosedOrder: boolean | null = null;
+    try {
+      await localDB.syncAllPending(tenant.id);
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        const queued = await localDB.getAllItems<any>('sync_queue');
+        const paymentAction = queued.find(action => action.id === paymentOperationId);
+        if (paymentAction?.status === 'SYNCED') {
+          const serverResult = paymentAction.serverResult as { orderClosed?: unknown } | undefined;
+          if (typeof serverResult?.orderClosed !== 'boolean') {
+            throw new Error('El servidor no devolvió el estado confirmado de cierre de la orden.');
+          }
+          serverClosedOrder = serverResult.orderClosed;
+          confirmedByServer = true;
+          break;
+        }
+        if (paymentAction?.status === 'FAILED') {
+          throw new Error(paymentAction.lastError || 'El servidor rechazó la validación del saldo.');
+        }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (!confirmedByServer) throw new Error('El servidor aún no confirmó el pago. No cierres ni vuelvas a cobrar esta cuenta; verifica la sincronización.');
+    } catch (error) {
+      onNotify?.({
+        id: `quick_payment_server_rejected_${generatedClave}`,
+        type: 'SYNC_ERROR',
+        title: 'Pago no confirmado por el servidor',
+        message: error instanceof Error ? error.message : 'No se confirmó el saldo. La vista de cobro permanece abierta.',
+        timestamp: new Date()
+      });
+      setIsProcessing(false);
+      processingLockRef.current = false;
+      return;
+    }
+
+    setPaymentSynced(confirmedByServer);
+    setPaymentServerClosedOrder(serverClosedOrder);
+    if (!isCreditoFuncionario) {
+      cashShiftService.recordSalePayment({
+        cashAmount: cashAmt,
+        cardAmount: cardAmt,
+        sinpeAmount: sinpeAmt,
+        subtotal,
+        tax: ivaTotal,
+        service10: servicio10,
+        registerId: currentRegister.id,
+        tenantId: tenant.id,
+        actor: staffList.find(staff => staff.id === selectedEmployeeId) || staffList[0],
+        reference: generatedClave
+      });
+    }
+
+    try {
       await localDB.enqueueOfflineAction(
         'DEDUCT_INVENTORY',
-        {
-          orderNumber: table.activeOrder?.orderNumber,
-          items: inventoryItems,
-          occurredAt: emissionDate.toISOString()
-        },
+        { orderNumber: table.activeOrder?.orderNumber, items: inventoryItems, occurredAt: emissionDate.toISOString() },
         `Inventario pendiente de descuento para ${table.name || 'Mesa'}`,
         tenant.id,
         buildInvoiceEffectOperationId(tenant.id, generatedClave, 'DEDUCT_INVENTORY')
@@ -439,15 +485,13 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
           buildInvoiceEffectOperationId(tenant.id, generatedClave, 'EMIT_INVOICE')
         );
       }
-      if (localDB.isOnline()) {
-        void localDB.syncAllPending(tenant.id).catch(error => console.warn('[POS Cloud] No se pudo iniciar la sincronización del cobro:', error));
-      }
+      if (localDB.isOnline()) await localDB.syncAllPending(tenant.id);
     } catch (error) {
       onNotify?.({
-        id: `quick_payment_queue_error_${generatedClave}`,
+        id: `quick_payment_effects_queue_error_${generatedClave}`,
         type: 'SYNC_ERROR',
-        title: 'No se pudo respaldar el pago',
-        message: error instanceof Error ? error.message : 'El cobro se procesó, pero no se pudo guardar su sincronización. Verifica el estado antes de volver a cobrar.',
+        title: 'Pago confirmado; quedan efectos pendientes',
+        message: error instanceof Error ? error.message : 'No se pudieron guardar los efectos secundarios del pago.',
         timestamp: new Date()
       });
     }
@@ -532,7 +576,21 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
     setIsFinalizing(true);
     setFinalizeError('');
     try {
-      await onPaymentComplete(methodSummary, total);
+      let serverClosedOrder = paymentServerClosedOrder;
+      if (serverClosedOrder === null) {
+        const operationId = buildOrderPaymentOperationId(tenant.id, table.activeOrder?.orderNumber || '', subAccountId);
+        const queued = await localDB.getAllItems<any>('sync_queue');
+        const paymentAction = queued.find(action => action.id === operationId);
+        const serverResult = paymentAction?.serverResult as { orderClosed?: unknown } | undefined;
+        if (paymentAction?.status !== 'SYNCED' || typeof serverResult?.orderClosed !== 'boolean') {
+          throw new Error('La orden seguirá abierta hasta que el servidor confirme el pago y su saldo.');
+        }
+        serverClosedOrder = serverResult.orderClosed;
+        setPaymentSynced(true);
+        setPaymentServerClosedOrder(serverClosedOrder);
+      }
+      if (serverClosedOrder === null) throw new Error('El servidor no confirmó el estado de cierre de la orden.');
+      await onPaymentComplete(methodSummary, total, serverClosedOrder);
       onClose();
     } catch (error) {
       const message = error instanceof Error ? error.message : 'No se pudo guardar el cierre de la comanda.';
@@ -591,10 +649,12 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
               <div className="flex items-center gap-2">
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
                 <span>
-                  <strong>¡Pago registrado con éxito!</strong>{' '}
-                  {emitToHacienda
-                    ? 'Factura transmitida a Hacienda Costa Rica v4.4.'
-                    : 'Ticket de caja interno generado.'}
+                  <strong>{paymentSynced ? '¡Pago confirmado por el servidor!' : 'Pago guardado localmente.'}</strong>{' '}
+                  {paymentSynced
+                    ? emitToHacienda
+                      ? 'La validación del saldo fue aceptada; el comprobante sigue su proceso de emisión.'
+                      : 'La validación del saldo fue aceptada; se generó un ticket interno.'
+                    : 'Queda pendiente de validación al recuperar la conexión; no uses otra terminal para cobrar esta cuenta.'}
                 </span>
               </div>
             </div>

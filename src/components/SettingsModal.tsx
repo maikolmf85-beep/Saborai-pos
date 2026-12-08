@@ -67,6 +67,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Local form state for business profile & tax regime
   const [selectedRegime, setSelectedRegime] = useState<TaxRegime>(tenant.taxRegime || 'TRADITIONAL');
   const [includeService10, setIncludeService10] = useState<boolean>(tenant.includeService10ByDefault ?? true);
+  const [roundToInteger, setRoundToInteger] = useState<boolean>(tenant.roundToInteger ?? true);
 
   const [confirmConfig, setConfirmConfig] = useState<{
     isOpen: boolean;
@@ -223,6 +224,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       location,
       taxRegime: selectedRegime,
       includeService10ByDefault: includeService10,
+      roundToInteger,
       haciendaConfig: tenant.haciendaConfig || haciendaService.getConfig() || undefined
     };
 
@@ -644,6 +646,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <span className="text-[11px] text-stone-500">
                         Se calculará automáticamente en comandas vivas, cobro rápido y módulo de facturación para mesas de salón.
                       </span>
+                    </div>
+                  </label>
+                  <label className="flex items-center gap-3 p-3 bg-stone-50 rounded-xl border border-stone-200/80 cursor-pointer hover:bg-stone-100/60 transition-colors">
+                    <input
+                      type="checkbox"
+                      checked={roundToInteger}
+                      onChange={(e) => setRoundToInteger(e.target.checked)}
+                      className="w-4 h-4 rounded border-stone-300 text-stone-900 focus:ring-[#588157]"
+                    />
+                    <div className="text-xs">
+                      <span className="font-bold text-stone-900 block">Redondear total a colones enteros</span>
+                      <span className="text-[11px] text-stone-500">La misma regla se valida en el servidor para cada pago.</span>
                     </div>
                   </label>
                 </div>

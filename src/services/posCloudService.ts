@@ -1,6 +1,14 @@
 import type { ElectronicInvoiceCR, Table } from '../types';
+import { buildOrderPaymentOperationId } from './paymentOrder';
 
 export type PosCloudAction = 'UPDATE_TABLE' | 'PAYMENT' | 'DEDUCT_INVENTORY' | 'EMIT_INVOICE';
+
+export interface OrderPaymentServerResult {
+  orderClosed: boolean;
+  alreadyApplied?: boolean;
+  dueAmount?: number;
+  remainingAmount?: number;
+}
 
 export interface SaleCloudPayload {
   table: Table;
@@ -8,13 +16,14 @@ export interface SaleCloudPayload {
   paymentMethod: '01-Efectivo' | '02-Tarjeta' | '03-SINPE_Movil' | '04-Credito';
   total: number;
   closeOrder: boolean;
+  accountId: string;
   items: Array<{ name: string; quantity: number; menuItemId?: string }>;
 }
 
 export function salePaymentOperationId(tenantId: string, sale: SaleCloudPayload): string {
   const orderNumber = sale.table.activeOrder?.orderNumber;
   if (!orderNumber) throw new Error('La venta no tiene número de orden.');
-  return `sale:${tenantId}:${sale.invoice.clave50Digitos || orderNumber}:payment`;
+  return buildOrderPaymentOperationId(tenantId, orderNumber, sale.accountId);
 }
 
 function createOperationId(action: PosCloudAction): string {
@@ -75,6 +84,8 @@ class PosCloudService {
           : sale.paymentMethod === '02-Tarjeta' ? 'CARD' : sale.paymentMethod === '04-Credito' ? 'CREDIT' : 'SINPE',
         provider: 'POS_ONLINE'
       }],
+      total: sale.total,
+      accountId: sale.accountId,
       employeeCredit: sale.paymentMethod === '04-Credito' && sale.table.activeOrder?.executiveEmployeeId
         ? {
             employeeId: sale.table.activeOrder.executiveEmployeeId,

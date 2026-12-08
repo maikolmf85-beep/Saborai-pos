@@ -28,6 +28,7 @@ export interface OfflineSyncQueueItem {
   attemptCount?: number;
   nextAttemptAt?: string;
   lastError?: string;
+  serverResult?: unknown;
   description: string;
 }
 
@@ -358,6 +359,7 @@ export class SaboraiLocalDB {
           ...processingItem,
           status: 'SYNCED',
           synced: true,
+          serverResult: data.result,
           lastError: undefined,
           nextAttemptAt: undefined
         });

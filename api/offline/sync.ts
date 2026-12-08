@@ -6,6 +6,8 @@ import { employeeSessionActorMatches } from '../_utils/employeeSession.js';
 import { recordEmployeeCreditTransaction } from '../_utils/employeeCredit.js';
 import { handleEmployeeCreditRequest } from '../_utils/employeeCreditEndpoint.js';
 import { handleOrderPrintProgressRequest } from '../_utils/orderPrintProgressEndpoint.js';
+import { normalizeOrderPaymentRequest } from '../_utils/orderPayment.js';
+import { effectiveTaxRate, parseTaxRate, parseTaxRegime, resolveTrustedMenuLine } from '../_utils/fiscalConfig.js';
 
 const SUPPORTED_ACTIONS = new Set(['UPDATE_TABLE', 'PAYMENT', 'DEDUCT_INVENTORY', 'EMIT_INVOICE']);
 
@@ -55,6 +57,25 @@ async function findBranch(tenantId: string, branchId?: string | null) {
   return data;
 }
 
+async function readTenantFiscalSettings(tenantId: string) {
+  const { data, error } = await supabaseAdmin
+    .from('tenants')
+    .select('tax_regime, include_service10_by_default, round_to_integer')
+    .eq('id', tenantId)
+    .maybeSingle();
+  const taxRegime = parseTaxRegime(data?.tax_regime);
+  if (error || !data || !taxRegime
+    || typeof data.include_service10_by_default !== 'boolean'
+    || typeof data.round_to_integer !== 'boolean') {
+    throw new Error('No se pudo confirmar la configuración fiscal del restaurante en el servidor.');
+  }
+  return {
+    taxRegime,
+    includeService10ByDefault: data.include_service10_by_default,
+    roundToInteger: data.round_to_integer
+  };
+}
+
 async function syncTable(tenantId: string, userId: string, employeeId: string | undefined, operationId: string, payload: any) {
   const scope = readOperationalScope(payload);
   const table = payload && typeof payload === 'object' ? payload : null;
@@ -62,6 +83,67 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
 
   const branch = await findBranch(tenantId, scope.branchId);
   if (!branch) throw new Error('No existe una sucursal activa para este restaurante.');
+
+  const activeOrder = table.activeOrder;
+  let existingOrderRow: any = null;
+  let orderFiscalSnapshot: { taxRegime: 'TRADITIONAL' | 'SIMPLIFIED'; includeService10: boolean; roundToInteger: boolean } | null = null;
+  let trustedOrderItems: Array<{ item: any; catalogItem: any; unitPrice: number; taxRate: number; selectedModifiers: unknown[] }> = [];
+  if (activeOrder && typeof activeOrder.orderNumber === 'string' && activeOrder.orderNumber.trim()) {
+    const configured = await readTenantFiscalSettings(tenantId);
+    const orderKey = `order:${tenantId}:${activeOrder.orderNumber.trim()}`;
+    const existingOrderResult = await supabaseAdmin
+      .from('pos_orders')
+      .select('id, status, tax_regime_snapshot, include_service10_snapshot, round_to_integer_snapshot')
+      .eq('tenant_id', tenantId)
+      .eq('idempotency_key', orderKey)
+      .maybeSingle();
+    if (existingOrderResult.error) throw new Error('No se pudo verificar el estado de la orden en la nube.');
+    existingOrderRow = existingOrderResult.data;
+    if (existingOrderRow?.status === 'CLOSED' || existingOrderRow?.status === 'CANCELLED') {
+      throw new Error('La orden ya está cerrada o cancelada; no se puede modificar.');
+    }
+    orderFiscalSnapshot = {
+      taxRegime: parseTaxRegime(existingOrderRow?.tax_regime_snapshot) || configured.taxRegime,
+      includeService10: typeof existingOrderRow?.include_service10_snapshot === 'boolean'
+        ? existingOrderRow.include_service10_snapshot : configured.includeService10ByDefault,
+      roundToInteger: typeof existingOrderRow?.round_to_integer_snapshot === 'boolean'
+        ? existingOrderRow.round_to_integer_snapshot : configured.roundToInteger
+    };
+
+    const items = Array.isArray(activeOrder.items) ? activeOrder.items : [];
+    if (items.length > 0) {
+      const externalIds = items.map((item: any) => typeof item?.id === 'string' ? item.id.trim() : '');
+      if (externalIds.some((id: string) => !id || id.length > 160)) {
+        throw new Error('Una partida de la orden no tiene un identificador de menú válido.');
+      }
+      const uniqueIds = Array.from(new Set(externalIds));
+      const catalogResult = await supabaseAdmin
+        .from('pos_menu_items')
+        .select('id, external_id, name, price, tax_rate, modifiers, station')
+        .eq('tenant_id', tenantId)
+        .is('branch_id', null)
+        .in('external_id', uniqueIds);
+      if (catalogResult.error) throw new Error('No se pudo verificar el catálogo fiscal del restaurante.');
+      const catalogByExternalId = new Map((catalogResult.data || []).map((row: any) => [String(row.external_id), row]));
+      if (uniqueIds.some(id => !catalogByExternalId.has(id))) {
+        throw new Error('El artículo no está en el catálogo fiscal del servidor. Inicie sesión como administrador para sincronizar el menú y vuelva a intentar.');
+      }
+      trustedOrderItems = items.map((item: any) => {
+        const catalogItem = catalogByExternalId.get(String(item.id).trim()) as any;
+        const catalogRate = parseTaxRate(catalogItem.tax_rate);
+        if (catalogRate === null) throw new Error('El catálogo del servidor contiene una tasa IVA no permitida.');
+        const trustedLine = resolveTrustedMenuLine(catalogItem.price, catalogItem.modifiers, item.selectedModifiers);
+        if (!trustedLine) throw new Error(`El precio o los modificadores de «${catalogItem.name}» no coinciden con el catálogo autorizado.`);
+        return {
+          item,
+          catalogItem,
+          unitPrice: trustedLine.unitPrice,
+          taxRate: effectiveTaxRate(catalogRate, orderFiscalSnapshot!.taxRegime),
+          selectedModifiers: trustedLine.selectedModifiers
+        };
+      });
+    }
+  }
 
   let existingTable: { id: string } | null = null;
   if (isUuid(table.id)) {
@@ -105,29 +187,23 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
   const tableResult = await supabaseAdmin.from('pos_tables').upsert(tableRow, { onConflict: 'id' }).select('id').single();
   if (tableResult.error || !tableResult.data) throw new Error('No se pudo guardar la mesa en la nube.');
 
-  const activeOrder = table.activeOrder;
   let orderId: string | null = null;
   if (activeOrder && typeof activeOrder.orderNumber === 'string' && activeOrder.orderNumber.trim()) {
     const orderKey = `order:${tenantId}:${activeOrder.orderNumber.trim()}`;
-    const existingOrder = await supabaseAdmin
-      .from('pos_orders')
-      .select('id')
-      .eq('tenant_id', tenantId)
-      .eq('idempotency_key', orderKey)
-      .maybeSingle();
-
-    if (existingOrder.data) {
-      orderId = existingOrder.data.id;
+    if (existingOrderRow) {
+      orderId = existingOrderRow.id;
       const updateResult = await supabaseAdmin
         .from('pos_orders')
         .update({
           branch_id: branch.id,
+          tax_regime_snapshot: orderFiscalSnapshot?.taxRegime,
+          include_service10_snapshot: orderFiscalSnapshot?.includeService10,
+          round_to_integer_snapshot: orderFiscalSnapshot?.roundToInteger,
           ...(scope.cashRegisterId ? { cash_register_id: scope.cashRegisterId } : {}),
           ...(scope.cashShiftId ? { cash_shift_id: scope.cashShiftId } : {}),
           ...(scope.terminalId ? { terminal_id: scope.terminalId } : {}),
           table_id: tableResult.data.id,
-          server_name: typeof activeOrder.server === 'string' ? activeOrder.server.slice(0, 120) : null,
-          status: 'OPEN'
+          server_name: typeof activeOrder.server === 'string' ? activeOrder.server.slice(0, 120) : null
         })
         .eq('id', orderId)
         .eq('tenant_id', tenantId);
@@ -144,6 +220,9 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
         .insert({
           tenant_id: tenantId,
           branch_id: branch.id,
+          tax_regime_snapshot: orderFiscalSnapshot?.taxRegime,
+          include_service10_snapshot: orderFiscalSnapshot?.includeService10,
+          round_to_integer_snapshot: orderFiscalSnapshot?.roundToInteger,
           cash_register_id: scope.cashRegisterId,
           cash_shift_id: scope.cashShiftId,
           terminal_id: scope.terminalId,
@@ -162,20 +241,21 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
       orderId = orderResult.data.id;
 
     }
-    const items = Array.isArray(activeOrder.items) ? activeOrder.items : [];
-    if (items.length > 0) {
-      const itemRows = items.map((item: any) => ({
+    if (trustedOrderItems.length > 0) {
+      const itemRows = trustedOrderItems.map(({ item, catalogItem, unitPrice, taxRate, selectedModifiers }) => ({
         tenant_id: tenantId,
         order_id: orderId,
-        menu_item_id: isUuid(item.id) ? item.id : null,
-        name_snapshot: String(item.name || 'Producto').slice(0, 200),
+        menu_item_id: catalogItem.id,
+        name_snapshot: String(catalogItem.name || 'Producto').slice(0, 200),
         quantity: Math.max(0.001, safeNumber(item.quantity, 1)),
-        unit_price: Math.max(0, safeNumber(item.price, 0)),
-        tax_rate: Math.max(0, safeNumber(item.taxRate, 0.13)),
-        modifiers: Array.isArray(item.selectedModifiers) ? item.selectedModifiers : [],
+        sub_account_id: Math.max(1, Math.floor(safeNumber(item.subAccountId, 1))),
+        unit_price: unitPrice,
+        tax_rate: taxRate,
+        modifiers: selectedModifiers,
         notes: typeof item.notes === 'string' ? item.notes.slice(0, 500) : null,
-        station: item.category === 'Bar' ? 'Bar' : item.category === 'Postres' ? 'Postres' : 'Cocina',
-        kds_status: item.kdsStatus || 'PENDING'
+        station: catalogItem.station === 'Bar' ? 'Bar' : catalogItem.station === 'Postres' ? 'Postres' : 'Cocina',
+        kds_status: item.kdsStatus === 'IN_PREPARATION' || item.kdsStatus === 'READY' || item.kdsStatus === 'SERVED'
+          ? item.kdsStatus : 'PENDING'
       }));
       const itemResult = await supabaseAdmin.from('pos_order_items').insert(itemRows);
       if (itemResult.error) throw new Error('No se pudieron guardar los artículos de la orden.');
@@ -219,86 +299,40 @@ async function syncEmployeeCredit(tenantId: string, userId: string, operationId:
 
 async function syncPayment(tenantId: string, userId: string, employeeId: string | undefined, operationId: string, payload: any) {
   const scope = readOperationalScope(payload);
-  const orderNumber = typeof payload?.orderNumber === 'string' ? payload.orderNumber.trim() : '';
-  const payments = Array.isArray(payload?.payments) ? payload.payments : [];
-  if (!orderNumber || payments.length === 0) throw new Error('El pago no contiene una orden y un desglose válido.');
-
-  const orderResult = await supabaseAdmin
-    .from('pos_orders')
-    .select('id, branch_id, cash_shift_id, cash_register_id, terminal_id')
-    .eq('tenant_id', tenantId)
-    .eq('idempotency_key', `order:${tenantId}:${orderNumber}`)
-    .maybeSingle();
-  if (orderResult.error || !orderResult.data) {
-    throw new Error('La orden aún no existe en la nube; se reintentará después de sincronizar la comanda.');
+  const request = normalizeOrderPaymentRequest(payload);
+  if (payload?.currency !== undefined && payload.currency !== 'CRC') {
+    throw new Error('Solo se permiten pagos en colones costarricenses.');
   }
 
-  const allowedMethods = new Set(['CASH', 'CARD', 'SINPE', 'MIXED', 'CREDIT']);
-  const inserted: string[] = [];
-  for (const [index, payment] of payments.entries()) {
-    const amount = safeNumber(payment?.amount, 0);
-    if (amount <= 0) continue;
-    const method = allowedMethods.has(payment?.method) ? payment.method : 'CASH';
-    const idempotencyKey = `${operationId}:${index}`;
-    const existing = await supabaseAdmin
-      .from('pos_payments')
-      .select('id')
-      .eq('tenant_id', tenantId)
-      .eq('idempotency_key', idempotencyKey)
-      .maybeSingle();
-    if (existing.data) {
-      inserted.push(existing.data.id);
-      continue;
-    }
-
-    const paymentResult = await supabaseAdmin
-      .from('pos_payments')
-      .insert({
-        tenant_id: tenantId,
-        order_id: orderResult.data.id,
-        branch_id: scope.branchId || orderResult.data.branch_id,
-        cash_shift_id: scope.cashShiftId || orderResult.data.cash_shift_id,
-        cash_register_id: scope.cashRegisterId || orderResult.data.cash_register_id,
-        terminal_id: scope.terminalId || orderResult.data.terminal_id,
-        amount,
-        method,
-        provider: typeof payment?.provider === 'string' ? payment.provider.slice(0, 80) : 'POS_OFFLINE_SYNC',
-        provider_transaction_id: typeof payment?.reference === 'string' ? payment.reference.slice(0, 160) : null,
-        status: 'PENDING',
-        idempotency_key: idempotencyKey
-      })
-      .select('id')
-      .single();
-    if (paymentResult.error || !paymentResult.data) throw new Error('No se pudo registrar el pago pendiente.');
-    inserted.push(paymentResult.data.id);
-  }
-
-  const creditAmount = payments
-    .filter((payment: any) => payment?.method === 'CREDIT')
-    .reduce((total: number, payment: any) => total + safeNumber(payment?.amount, 0), 0);
-  if (creditAmount > 0) await syncEmployeeCredit(tenantId, userId, operationId, orderResult.data.id, orderNumber, payload, creditAmount);
-
-  if (payload?.closeOrder === true) {
-    const closeResult = await supabaseAdmin
-      .from('pos_orders')
-      .update({ status: 'CLOSED', closed_at: new Date().toISOString() })
-      .eq('id', orderResult.data.id)
-      .eq('tenant_id', tenantId);
-    if (closeResult.error) throw new Error('No se pudo cerrar la orden en la nube.');
-  }
-
-  await supabaseAdmin.from('pos_audit_events').insert({
-    tenant_id: tenantId,
-    actor_user_id: userId,
-    action: 'OFFLINE_SYNC',
-    actor_employee_id: employeeId || null,
-    entity_type: 'PAYMENT',
-    entity_id: orderResult.data.id,
-    request_id: operationId,
-    metadata: { paymentIds: inserted, orderNumber, status: 'PENDING', source: 'pwa' }
+  const { data, error } = await supabaseAdmin.rpc('apply_pos_order_payment', {
+    p_tenant_id: tenantId,
+    p_order_number: request.orderNumber,
+    p_operation_id: operationId,
+    p_account_id: request.accountId,
+    p_payments: request.payments,
+    p_branch_id: scope.branchId,
+    p_cash_register_id: scope.cashRegisterId,
+    p_cash_shift_id: scope.cashShiftId,
+    p_terminal_id: scope.terminalId,
+    p_actor_user_id: userId,
+    p_actor_employee_id: employeeId || null
   });
+  if (error || !data || typeof data !== 'object') {
+    throw new Error(error?.message || 'No se pudo validar y registrar el pago en una sola operación.');
+  }
 
-  return { orderId: orderResult.data.id, paymentIds: inserted, status: 'PENDING' };
+  const result = data as Record<string, any>;
+  const orderId = typeof result.orderId === 'string' ? result.orderId : '';
+  if (!orderId) throw new Error('El servidor no confirmó la orden del pago.');
+
+  const creditAmount = request.payments
+    .filter(payment => payment.method === 'CREDIT')
+    .reduce((total, payment) => total + payment.amount, 0);
+  if (creditAmount > 0) {
+    await syncEmployeeCredit(tenantId, userId, operationId, orderId, request.orderNumber, payload, creditAmount);
+  }
+
+  return { ...result, status: 'PENDING' };
 }
 
 async function findOrder(tenantId: string, orderNumber: unknown) {
@@ -462,7 +496,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     .eq('request_id', operationId)
     .limit(1)
     .maybeSingle();
-  if (existingAudit.data) return res.status(200).json({ success: true, alreadyApplied: true, result: existingAudit.data.metadata });
+  if (existingAudit.data && action !== 'PAYMENT') {
+    return res.status(200).json({ success: true, alreadyApplied: true, result: existingAudit.data.metadata });
+  }
 
   try {
     const result = action === 'PAYMENT'

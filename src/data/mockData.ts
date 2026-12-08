@@ -13,6 +13,7 @@ export const initialTenant: TenantInfo = {
   monthlyFee: 39900,
   taxRegime: 'TRADITIONAL',
   includeService10ByDefault: true,
+  roundToInteger: true,
   zones: [],
   menuCategories: []
 };

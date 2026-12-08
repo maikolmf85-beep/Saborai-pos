@@ -35,7 +35,7 @@ import { SaboraiSubscription } from './components/WelcomeGate';
 import { initialTenant, initialTables, sampleMenuItems } from './data/mockData';
 import { Table, TenantInfo, SubscriptionPlan, SubscriptionStatus, UserProfile, MenuItem, KDSOrder } from './types';
 import { localDB } from './services/db';
-import { posCloudService, SaleCloudPayload, salePaymentOperationId } from './services/posCloudService';
+import { posCloudService, OrderPaymentServerResult, SaleCloudPayload, salePaymentOperationId } from './services/posCloudService';
 import { employeeCreditService } from './services/employeeCreditService';
 import { createEmployeeSession, fetchEmployeeRoster, syncEmployeeRoster, withoutEmployeePin } from './services/employeeSessionService';
 import { soundService } from './services/soundEffects';
@@ -49,6 +49,7 @@ import { isCloudTenantUuid, projectTableLayout, readTableLayout, seedTableLayout
 import { mergeConcurrentTableLayouts } from './services/tableLayoutConcurrency';
 import { applyPendingTableLayout, clearPendingTableLayout, isPendingTableLayoutApplied, persistPendingTableLayout, readPendingTableLayout } from './services/pendingTableLayout';
 import { normalizeTenantZones, persistTenantZones, resolveTenantZones } from './services/tenantZones';
+import { saveTenantFiscalSettings, syncTenantMenuCatalog } from './services/tenantFiscalService';
 import { readTableSnapshot } from './services/tableSync';
 import { getDefaultTableServerName, isTableServiceServerName } from './services/tableWaiterAssignment';
 import { createKdsDispatchId } from './services/kdsDispatchId';
@@ -220,6 +221,7 @@ export function App() {
           zones: Array.isArray(savedZones) ? savedZones : (parsed.zones || []),
           taxRegime: parsed.taxRegime || 'TRADITIONAL',
           includeService10ByDefault: parsed.includeService10ByDefault ?? true,
+          roundToInteger: parsed.roundToInteger ?? true,
           haciendaConfig: { ...(parsed.haciendaConfig || {}), ...(savedHaciendaConfig || {}) }
         };
       }
@@ -260,6 +262,11 @@ export function App() {
   const handleUpdateTenant = (updated: TenantInfo, skipBroadcast = false) => {
     const shouldPersistZones = !skipBroadcast
       && JSON.stringify(normalizeTenantZones(updated.zones)) !== JSON.stringify(normalizeTenantZones(tenant.zones));
+    const shouldPersistFiscalSettings = !skipBroadcast && isCloudTenantUuid(updated.id) && (
+      updated.taxRegime !== tenant.taxRegime
+      || updated.includeService10ByDefault !== tenant.includeService10ByDefault
+      || updated.roundToInteger !== tenant.roundToInteger
+    );
     activeTenantIdRef.current = updated.id;
     setTenant(updated);
     setActiveTenantId(updated.id);
@@ -283,6 +290,48 @@ export function App() {
             type: 'SYNC_ERROR',
             title: 'No se confirmaron los salones',
             message: 'El servidor no confirmó el cambio. Revisa tu conexión antes de volver a intentarlo.',
+            timestamp: new Date()
+          });
+        });
+      }
+      if (shouldPersistFiscalSettings) {
+        void saveTenantFiscalSettings({
+          taxRegime: updated.taxRegime || 'TRADITIONAL',
+          includeService10ByDefault: updated.includeService10ByDefault ?? true,
+          roundToInteger: updated.roundToInteger ?? true
+        }).then(settings => {
+          setTenant(current => {
+            if (current.id !== updated.id) return current;
+            const confirmed = { ...current, ...settings };
+            try {
+              localStorage.setItem('saborai_tenant', JSON.stringify(confirmed));
+              setTenantItem('tenant_profile', confirmed, updated.id);
+            } catch {}
+            if (broadcastTenantRef.current) broadcastTenantRef.current(confirmed);
+            return confirmed;
+          });
+        }).catch(error => {
+          console.warn('[SaborAI] No se pudo confirmar la configuración fiscal:', error);
+          setTenant(current => {
+            if (current.id !== updated.id) return current;
+            const reverted = {
+              ...current,
+              taxRegime: tenant.taxRegime || 'TRADITIONAL',
+              includeService10ByDefault: tenant.includeService10ByDefault ?? true,
+              roundToInteger: tenant.roundToInteger ?? true
+            };
+            try {
+              localStorage.setItem('saborai_tenant', JSON.stringify(reverted));
+              setTenantItem('tenant_profile', reverted, updated.id);
+            } catch {}
+            if (broadcastTenantRef.current) broadcastTenantRef.current(reverted);
+            return reverted;
+          });
+          addNotification({
+            id: `fiscal_settings_sync_error_${Date.now()}`,
+            type: 'SYNC_ERROR',
+            title: 'No se confirmó la configuración fiscal',
+            message: 'El servidor no confirmó el cambio. Los próximos cobros se validan con la configuración guardada en servidor; revisa la conexión y vuelve a guardar.',
             timestamp: new Date()
           });
         });
@@ -398,8 +447,11 @@ export function App() {
             currency: data.tenant.currency,
             monthlyFee: data.tenant.monthly_fee || 39900,
             onboardingCompleted: data.tenant.onboardingCompleted,
-            taxRegime: savedTenant?.taxRegime || 'TRADITIONAL',
-            includeService10ByDefault: savedTenant?.includeService10ByDefault ?? true,
+            taxRegime: data.tenant.tax_regime || savedTenant?.taxRegime || 'TRADITIONAL',
+            includeService10ByDefault: typeof data.tenant.include_service10_by_default === 'boolean'
+              ? data.tenant.include_service10_by_default : savedTenant?.includeService10ByDefault ?? true,
+            roundToInteger: typeof data.tenant.round_to_integer === 'boolean'
+              ? data.tenant.round_to_integer : savedTenant?.roundToInteger ?? true,
             haciendaConfig: savedTenant?.haciendaConfig || savedHaciendaConfig,
             zones: resolveTenantZones(
               data.tenant.zones,
@@ -420,7 +472,28 @@ export function App() {
           setCurrentUser(effectiveUser);
           activeTenantIdRef.current = tenantObj.id;
           setTenant(tenantObj);
-          setMenuItems(getTenantItem<MenuItem[]>('menu', tenantObj.id) || []);
+          const loggedMenu = getTenantItem<MenuItem[]>('menu', tenantObj.id) || [];
+          setMenuItems(loggedMenu);
+          if (user.role === 'ADMIN' && isCloudTenantUuid(tenantObj.id) && loggedMenu.length > 0) {
+            void syncTenantMenuCatalog(loggedMenu, 'initialize').then(serverRates => {
+              const rateById = new Map(serverRates.map(item => [item.id, item.taxRate]));
+              const authoritativeMenu = loggedMenu.map(item => {
+                const serverRate = rateById.get(item.id);
+                return typeof serverRate === 'number' ? { ...item, taxRate: serverRate } : item;
+              });
+              setMenuItems(authoritativeMenu);
+              setTenantItem('menu', authoritativeMenu, tenantObj.id);
+            }).catch(error => {
+              console.warn('[SaborAI] No se pudo inicializar el catálogo fiscal:', error);
+              addNotification({
+                id: `menu_catalog_bootstrap_error_${Date.now()}`,
+                type: 'SYNC_ERROR',
+                title: 'No se confirmó el catálogo fiscal',
+                message: 'Un administrador debe sincronizar el menú con el servidor antes de aceptar pagos de esos artículos.',
+                timestamp: new Date()
+              });
+            });
+          }
           setTables(normalizeTablePositions(getTenantItem<Table[]>('tables', tenantObj.id) || []));
           const cachedStaff = getTenantItem<UserProfile[]>('staff', tenantObj.id) || [effectiveUser];
           const effectiveStaff = data.employeeSession ? redactEmployeePins(cachedStaff) : cachedStaff;
@@ -479,6 +552,18 @@ export function App() {
     try {
       setTenantItem('menu', updatedMenu, tenant.id);
     } catch {}
+    if (!skipBroadcast && currentUser?.role === 'ADMIN' && isCloudTenantUuid(tenant.id) && updatedMenu.length > 0) {
+      void syncTenantMenuCatalog(updatedMenu, 'update').catch(error => {
+        console.warn('[SaborAI] No se pudo guardar el catálogo fiscal:', error);
+        addNotification({
+          id: `menu_catalog_sync_error_${Date.now()}`,
+          type: 'SYNC_ERROR',
+          title: 'No se confirmó el catálogo de artículos',
+          message: 'Los cobros que incluyan artículos no guardados en el catálogo del servidor se rechazarán hasta confirmar la sincronización.',
+          timestamp: new Date()
+        });
+      });
+    }
   };
 
   // Keep menuItems reactively synchronized with inventory stock deductions
@@ -1313,8 +1398,9 @@ export function App() {
       ...loggedTenant,
       zones: resolveTenantZones(loggedTenant.zones, savedTenant?.zones),
       menuCategories: savedTenant?.menuCategories ?? loggedTenant.menuCategories ?? [],
-      taxRegime: savedTenant?.taxRegime ?? loggedTenant.taxRegime,
-      includeService10ByDefault: savedTenant?.includeService10ByDefault ?? loggedTenant.includeService10ByDefault,
+      taxRegime: loggedTenant.taxRegime ?? savedTenant?.taxRegime ?? 'TRADITIONAL',
+      includeService10ByDefault: loggedTenant.includeService10ByDefault ?? savedTenant?.includeService10ByDefault ?? true,
+      roundToInteger: loggedTenant.roundToInteger ?? savedTenant?.roundToInteger ?? true,
       haciendaConfig: savedTenant?.haciendaConfig ?? loggedTenant.haciendaConfig
     };
 
@@ -1325,7 +1411,28 @@ export function App() {
     printerService.setTenantContext(restoredTenant.id);
     setCurrentUser(user);
     setTenant(restoredTenant);
-    setMenuItems(getTenantItem<MenuItem[]>('menu', restoredTenant.id) || []);
+    const loggedMenu = getTenantItem<MenuItem[]>('menu', restoredTenant.id) || [];
+    setMenuItems(loggedMenu);
+    if (user.role === 'ADMIN' && isCloudTenantUuid(restoredTenant.id) && loggedMenu.length > 0) {
+      void syncTenantMenuCatalog(loggedMenu, 'initialize').then(serverRates => {
+        const rateById = new Map(serverRates.map(item => [item.id, item.taxRate]));
+        const authoritativeMenu = loggedMenu.map(item => {
+          const serverRate = rateById.get(item.id);
+          return typeof serverRate === 'number' ? { ...item, taxRate: serverRate } : item;
+        });
+        setMenuItems(authoritativeMenu);
+        setTenantItem('menu', authoritativeMenu, restoredTenant.id);
+      }).catch(error => {
+        console.warn('[SaborAI] No se pudo inicializar el catálogo fiscal:', error);
+        addNotification({
+          id: `menu_catalog_bootstrap_error_${Date.now()}`,
+          type: 'SYNC_ERROR',
+          title: 'No se confirmó el catálogo fiscal',
+          message: 'Un administrador debe sincronizar el menú con el servidor antes de aceptar pagos de esos artículos.',
+          timestamp: new Date()
+        });
+      });
+    }
     setTables(normalizeTablePositions(getTenantItem<Table[]>('tables', restoredTenant.id) || []));
     setStaffList(getTenantItem<UserProfile[]>('staff', restoredTenant.id) || [user]);
     try {
@@ -1603,7 +1710,7 @@ export function App() {
     setActiveTab('billing');
   };
 
-  const handleRegisterPayment = async (sale: SaleCloudPayload): Promise<void> => {
+  const handleRegisterPayment = async (sale: SaleCloudPayload): Promise<OrderPaymentServerResult> => {
     const paymentOperationId = salePaymentOperationId(tenant.id, sale);
     const orderNumber = sale.table.activeOrder?.orderNumber;
     const operationPrefix = `sale:${tenant.id}:${sale.invoice.clave50Digitos || orderNumber}`;
@@ -1634,6 +1741,8 @@ export function App() {
         method: sale.paymentMethod === '01-Efectivo' ? 'CASH' : sale.paymentMethod === '02-Tarjeta' ? 'CARD' : sale.paymentMethod === '04-Credito' ? 'CREDIT' : 'SINPE',
         provider: 'POS_OFFLINE_FALLBACK'
       }],
+      total: sale.total,
+      accountId: sale.accountId,
       employeeCredit,
       closeOrder: sale.closeOrder
     };
@@ -1642,6 +1751,29 @@ export function App() {
       items: sale.items
     };
 
+    await localDB.enqueueOfflineAction('UPDATE_TABLE', sale.table, `Mesa ${sale.table.name}: orden preparada para el pago`, tenant.id, tableOperationId);
+    await localDB.enqueueOfflineAction('PAYMENT', paymentPayload, 'Pago y cierre guardados para sincronización', tenant.id, paymentOperationId);
+    await localDB.enqueueOfflineAction('DEDUCT_INVENTORY', inventoryPayload, 'Descuento de inventario guardado para sincronización', tenant.id, inventoryOperationId);
+    await localDB.enqueueOfflineAction('EMIT_INVOICE', invoicePayload, 'Factura guardada para sincronización', tenant.id, invoiceOperationId);
+
+    if (localDB.isOnline()) await localDB.syncAllPending(tenant.id);
+
+    const saleOperationIds = new Set([tableOperationId, paymentOperationId, inventoryOperationId, invoiceOperationId]);
+    const pendingSaleOperations = (await localDB.getPendingItems(tenant.id)).filter(item => saleOperationIds.has(item.id));
+    const savedSaleOperations = await localDB.getAllItems<any>('sync_queue');
+    const paymentQueueItem = savedSaleOperations.find(item => item.id === paymentOperationId);
+    const serverResult = paymentQueueItem?.serverResult as OrderPaymentServerResult | undefined;
+    if (!localDB.isOnline() || paymentQueueItem?.status !== 'SYNCED' || typeof serverResult?.orderClosed !== 'boolean') {
+      const reason = paymentQueueItem?.lastError || 'El servidor no confirmó la validación del saldo ni el estado de cierre.';
+      addNotification({
+        id: `payment_sync_rejected_${paymentOperationId}`,
+        type: 'SYNC_ERROR',
+        title: 'Pago no confirmado por el servidor',
+        message: reason,
+        timestamp: new Date()
+      });
+      throw new Error(reason);
+    }
     if (sale.paymentMethod === '04-Credito' && executiveEmployeeId) {
       employeeCreditService.recordCharge({
         tenantId: tenant.id,
@@ -1654,16 +1786,6 @@ export function App() {
         idempotencyKey: employeeCredit?.idempotencyKey || `credit:${paymentOperationId}`
       });
     }
-
-    await localDB.enqueueOfflineAction('UPDATE_TABLE', sale.table, `Mesa ${sale.table.name}: orden preparada para el pago`, tenant.id, tableOperationId);
-    await localDB.enqueueOfflineAction('PAYMENT', paymentPayload, 'Pago y cierre guardados para sincronización', tenant.id, paymentOperationId);
-    await localDB.enqueueOfflineAction('DEDUCT_INVENTORY', inventoryPayload, 'Descuento de inventario guardado para sincronización', tenant.id, inventoryOperationId);
-    await localDB.enqueueOfflineAction('EMIT_INVOICE', invoicePayload, 'Factura guardada para sincronización', tenant.id, invoiceOperationId);
-
-    if (localDB.isOnline()) await localDB.syncAllPending(tenant.id);
-
-    const saleOperationIds = new Set([tableOperationId, paymentOperationId, inventoryOperationId, invoiceOperationId]);
-    const pendingSaleOperations = (await localDB.getPendingItems(tenant.id)).filter(item => saleOperationIds.has(item.id));
     if (pendingSaleOperations.length > 0) {
       addNotification({
         id: `payment_sync_pending_${paymentOperationId}`,
@@ -1672,10 +1794,11 @@ export function App() {
         message: 'El pago quedó guardado en este dispositivo, pero no se confirmó en la nube. Revisa la conexión antes de volver a cobrar o usar otra terminal.',
         timestamp: new Date()
       });
-      return;
+      if (!localDB.isOnline()) return;
     }
 
     await employeeCreditService.refreshLedger(tenant.id).catch(error => console.warn('[Employee Credit] No se pudo actualizar la vista local:', error));
+    return serverResult;
   };
 
   const handleSaveOrder = async (tableToSave: Table): Promise<Table> => {

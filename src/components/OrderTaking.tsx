@@ -661,11 +661,11 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
     setPaymentModalOpen(true);
   };
 
-  const handlePaymentComplete = async (_method: string, _amount: number) => {
+  const handlePaymentComplete = async (_method: string, _amount: number, serverOrderClosed: boolean) => {
     const isAll = paymentTargetDiner.id === 'ALL';
     const remainingItems = isAll ? [] : currentOrderItems.filter(i => i.subAccountId !== paymentTargetDiner.id);
 
-    if (isAll || remainingItems.length === 0) {
+    if (serverOrderClosed) {
       const updatedTable: Table = {
         ...table,
         status: 'AVAILABLE',
@@ -674,19 +674,28 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
       await onSaveOrder(updatedTable);
       onBackToTables();
     } else {
+      const itemsToKeep = remainingItems.length > 0 ? remainingItems : currentOrderItems;
+      if (remainingItems.length === 0 && onNotify) onNotify({
+        id: `payment_balance_remaining_${table.id}_${Date.now()}`,
+        type: 'SYNC_ERROR',
+        title: 'Pago confirmado; orden abierta',
+        message: 'El servidor indica que aún queda saldo. La mesa se mantiene abierta para revisar la cuenta.',
+        timestamp: new Date()
+      });
       const updatedTable: Table = {
         ...table,
+        status: 'OCCUPIED',
         activeOrder: {
           ...(table?.activeOrder || {}),
           orderNumber: table?.activeOrder?.orderNumber || `ORD-${Math.floor(1000 + Math.random() * 9000)}`,
           server: assignedServerName,
           openedAt: table?.activeOrder?.openedAt || 'Ahora',
           subAccounts: subAccounts,
-          items: remainingItems
+          items: itemsToKeep
         }
       };
       await onSaveOrder(updatedTable);
-      setCurrentOrderItems(remainingItems);
+      setCurrentOrderItems(itemsToKeep);
     }
   };
 

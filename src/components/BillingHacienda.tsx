@@ -33,6 +33,7 @@ import { printerService } from '../services/printerService';
 import { soundService } from '../services/soundEffects';
 import { PosNotification } from './NotificationToast';
 import { calculateHaciendaTotals, claimInvoiceSideEffect, normalizeReceptorIdentificacion, validateReceptorIdentificacion } from '../services/haciendaRules';
+import type { OrderPaymentServerResult } from '../services/posCloudService';
 
 interface BillingHaciendaProps {
   tenant: TenantInfo;
@@ -46,8 +47,9 @@ interface BillingHaciendaProps {
     paymentMethod: '01-Efectivo' | '02-Tarjeta' | '03-SINPE_Movil' | '04-Credito';
     total: number;
     closeOrder: boolean;
+    accountId: string;
     items: Array<{ name: string; quantity: number; menuItemId?: string }>;
-  }) => void | Promise<void>;
+  }) => Promise<OrderPaymentServerResult>;
   onOpenCashShift?: (initialTab?: 'status' | 'close') => void;
   onOpenHaciendaHistory?: () => void;
   onNotify?: (notif: PosNotification) => void;
@@ -119,7 +121,7 @@ export const BillingHacienda: React.FC<BillingHaciendaProps> = ({
   const [plazoCredito, setPlazoCredito] = useState<string>('');
   const [cashReceived, setCashReceived] = useState<string>('');
   const [isSearchingHacienda, setIsSearchingHacienda] = useState(false);
-  const [includeService10, setIncludeService10] = useState(tenant.includeService10ByDefault ?? true);
+  const includeService10 = tenant.includeService10ByDefault ?? true;
   const [savedCustomers, setSavedCustomers] = useState<Array<{ cedula: string; name: string; email?: string; activityCode?: string }>>(() => {
     try {
       return getTenantItem<Array<{ cedula: string; name: string; email?: string; activityCode?: string }>>('customers', tenant.id) || [];
@@ -144,7 +146,7 @@ export const BillingHacienda: React.FC<BillingHaciendaProps> = ({
   const iva2 = calculatedTaxes.taxByRate['0.02'] || 0;
   const iva1 = calculatedTaxes.taxByRate['0.01'] || 0;
   const servicio10 = calculatedTaxes.service10;
-  const total = calculatedTaxes.total;
+  const total = tenant.roundToInteger === false ? calculatedTaxes.total : Math.round(calculatedTaxes.total);
   const currentRegister = cashShiftService.getCurrentRegister();
   const currentShift = cashShiftService.getActiveShift();
   const isExecutiveOrder = Boolean(selectedTable?.activeOrder?.executiveEmployeeId);
@@ -527,10 +529,87 @@ Medio de Pago: ${paymentMethod}
       return;
     }
     retryInvoiceRef.current = finalInvoice;
+
+    const isPayingAll = selectedSubAccount === 'ALL';
+    const accountId = isPayingAll ? 'ALL' : String(selectedSubAccount);
+    const remainingItems = isPayingAll ? [] : orderItems.filter(i => (i.subAccountId || 1) !== selectedSubAccount);
+    const effectiveTable: Table = selectedTable || {
+      id: 'tbl_caja_rapida', number: 0, name: 'Venta Directa / Caja', zone: 'Caja',
+      seats: 1, shape: 'square', status: 'AVAILABLE', x: 0, y: 0
+    };
+    const closesLocally = isPayingAll || remainingItems.length === 0;
+    const cloudTable: Table = {
+      ...effectiveTable,
+      status: 'OCCUPIED',
+      activeOrder: {
+        ...(selectedTable?.activeOrder || {}),
+        orderNumber: selectedTable?.activeOrder?.orderNumber || `ORD-${Date.now()}`,
+        server: effectiveServerName,
+        openedAt: selectedTable?.activeOrder?.openedAt || new Date().toISOString(),
+        subAccounts,
+        items: orderItems.length > 0 ? orderItems : activeItems
+      }
+    };
+
+    let serverResult: OrderPaymentServerResult;
+    try {
+      serverResult = await onRegisterPayment?.({
+        table: cloudTable,
+        invoice: finalInvoice,
+        paymentMethod,
+        total,
+        closeOrder: closesLocally,
+        accountId,
+        items: activeItems.map(item => ({ name: item.name, quantity: item.quantity, menuItemId: item.id }))
+      });
+      if (!serverResult || typeof serverResult.orderClosed !== 'boolean') {
+        throw new Error('El servidor no confirmó si la orden quedó cerrada o mantiene saldo.');
+      }
+    } catch (error) {
+      retryInvoiceRef.current = null;
+      setHaciendaEmissionStatus(null);
+      setIsInvoiceEmitted(false);
+      setIsInvoiceSubmitting(false);
+      setEmittedInfo(null);
+      emissionLockRef.current = false;
+      if (onNotify) onNotify({
+        id: `payment_server_rejected_${built.clave}`,
+        type: 'SYNC_ERROR',
+        title: 'Pago no confirmado por el servidor',
+        message: error instanceof Error ? error.message : 'No se confirmó el saldo; la orden permanece abierta.',
+        timestamp: new Date()
+      });
+      return;
+    }
+
+    const updatedTable: Table = serverResult.orderClosed
+      ? { ...effectiveTable, status: 'AVAILABLE', activeOrder: undefined }
+      : {
+          ...effectiveTable,
+          status: 'OCCUPIED',
+          activeOrder: {
+            ...(selectedTable?.activeOrder || {}),
+            orderNumber: selectedTable?.activeOrder?.orderNumber || 'ORD-8921',
+            server: effectiveServerName,
+            openedAt: selectedTable?.activeOrder?.openedAt || 'Ahora',
+            subAccounts,
+            items: remainingItems.length > 0 ? remainingItems : orderItems
+          }
+        };
+    if (!serverResult.orderClosed && remainingItems.length === 0 && onNotify) {
+      onNotify({
+        id: `payment_order_still_open_${built.clave}`,
+        type: 'SYNC_ERROR',
+        title: 'Pago confirmado; orden con saldo pendiente',
+        message: 'El servidor mantiene la orden abierta. Revisa o sincroniza sus artículos antes de continuar.',
+        timestamp: new Date()
+      });
+    }
+
     setHaciendaEmissionStatus('PROCESANDO');
     setIsInvoiceEmitted(true);
 
-    // Guardar pago e inventario solo una vez por clave; el retry reusa este mismo comprobante.
+    // Solo después de validar el saldo se registran caja/inventario y se emite el comprobante.
     if (claimInvoiceSideEffect(finalInvoice.clave50Digitos, sideEffectsInvoiceRefsRef.current)) {
       let cashAmt = 0;
       let cardAmt = 0;
@@ -540,25 +619,17 @@ Medio de Pago: ${paymentMethod}
       else if (paymentMethod === '03-SINPE_Movil') sinpeAmt = total;
 
       if (paymentMethod !== '04-Credito') cashShiftService.recordSalePayment({
-        cashAmount: cashAmt,
-        cardAmount: cardAmt,
-        sinpeAmount: sinpeAmt,
-        subtotal,
-        tax: ivaTotal,
-        service10: servicio10,
-        registerId: currentRegister.id,
-        tenantId: tenant.id,
-        actor: currentUser || undefined,
-        reference: finalInvoice.clave50Digitos
+        cashAmount: cashAmt, cardAmount: cardAmt, sinpeAmount: sinpeAmt,
+        subtotal, tax: ivaTotal, service10: servicio10,
+        registerId: currentRegister.id, tenantId: tenant.id,
+        actor: currentUser || undefined, reference: finalInvoice.clave50Digitos
       });
 
       const itemsToDeduct = activeItems.map(it => ({ name: it.name, quantity: it.quantity }));
       const deductionResult = inventoryService.deductItemsStock(itemsToDeduct, 'SALE_DEDUCTION', finalInvoice.clave50Digitos);
       if (deductionResult.depletedItems.length > 0 && onNotify) {
         onNotify({
-          id: `depleted_${Date.now()}`,
-          type: 'HACIENDA_UPDATE',
-          title: 'Insumos agotados en cocina',
+          id: `depleted_${Date.now()}`, type: 'HACIENDA_UPDATE', title: 'Insumos agotados en cocina',
           message: `Los siguientes platillos quedaron agotados: ${deductionResult.depletedItems.join(', ')}`,
           timestamp: new Date()
         });
@@ -568,9 +639,7 @@ Medio de Pago: ${paymentMethod}
     }
 
     haciendaService.emitInvoice(finalInvoice, (status, detail, completed) => {
-      if (status === 'ACEPTADO' || status === 'RECHAZADO') {
-        setHaciendaEmissionStatus(status);
-      }
+      if (status === 'ACEPTADO' || status === 'RECHAZADO') setHaciendaEmissionStatus(status);
       if (completed || status === 'ACEPTADO' || status === 'RECHAZADO' || status === 'ANULADO') {
         setIsInvoiceSubmitting(false);
         emissionLockRef.current = false;
@@ -578,94 +647,18 @@ Medio de Pago: ${paymentMethod}
       let msg = detail || '';
       if (status === 'RECHAZADO' && detail && detail.includes('-408')) {
         msg = 'Error -408 en Hacienda: El Código de Actividad no coincide con su registro en ATV. Vaya a Ajustes → Hacienda y seleccione su actividad inscrita en ATV.';
-      } else if (status === 'ACEPTADO') {
-        msg = `Hacienda aceptó la factura ${built.clave.slice(-6)}`;
-      }
-      if (onNotify) {
-        onNotify({
-          id: `hacienda_${Date.now()}`,
-          type: status === 'ACEPTADO' ? 'ORDER_READY' : status === 'RECHAZADO' ? 'NEW_ORDER' : 'HACIENDA_UPDATE',
-          title: status === 'ACEPTADO' ? '✅ Factura Aceptada' : status === 'RECHAZADO' ? '❌ Factura Rechazada (DGT)' : '⏳ Procesando DGT...',
-          message: msg || `Enviando XML a Hacienda...`,
-          station: 'Bar',
-          tableNumber: 0,
-          server: 'Sistema',
-          timestamp: new Date()
-        });
-      }
+      } else if (status === 'ACEPTADO') msg = `Hacienda aceptó la factura ${built.clave.slice(-6)}`;
+      if (onNotify) onNotify({
+        id: `hacienda_${Date.now()}`,
+        type: status === 'ACEPTADO' ? 'ORDER_READY' : status === 'RECHAZADO' ? 'NEW_ORDER' : 'HACIENDA_UPDATE',
+        title: status === 'ACEPTADO' ? '✅ Factura Aceptada' : status === 'RECHAZADO' ? '❌ Factura Rechazada (DGT)' : '⏳ Procesando DGT...',
+        message: msg || 'Enviando XML a Hacienda...', station: 'Bar', tableNumber: 0, server: 'Sistema', timestamp: new Date()
+      });
     });
 
-    // 3. Liberar la mesa si se pagó la cuenta completa, o actualizar ítems si fue por subcuenta
-    const isPayingAll = selectedSubAccount === 'ALL';
-    const remainingItems = isPayingAll ? [] : orderItems.filter(i => (i.subAccountId || 1) !== selectedSubAccount);
-
-    const effectiveTable: Table = selectedTable || {
-      id: 'tbl_caja_rapida',
-      number: 0,
-      name: 'Venta Directa / Caja',
-      zone: 'Caja',
-      seats: 1,
-      shape: 'square',
-      status: 'AVAILABLE',
-      x: 0,
-      y: 0
-    };
-
-    let updatedTable: Table;
-    if (isPayingAll || remainingItems.length === 0) {
-      updatedTable = {
-        ...effectiveTable,
-        status: 'AVAILABLE',
-        activeOrder: undefined
-      };
-      setOrderItems([]);
-    } else {
-      updatedTable = {
-        ...effectiveTable,
-        status: 'OCCUPIED',
-        activeOrder: {
-          ...(selectedTable?.activeOrder || {}),
-          orderNumber: selectedTable?.activeOrder?.orderNumber || 'ORD-8921',
-          server: effectiveServerName,
-          openedAt: selectedTable?.activeOrder?.openedAt || 'Ahora',
-          subAccounts,
-          items: remainingItems
-        }
-      };
-      setOrderItems(remainingItems);
-    }
-
-    if (onSaveTable && selectedTable) {
-      await onSaveTable(updatedTable);
-    }
-
-    const cloudTable: Table = {
-      ...updatedTable,
-      activeOrder: {
-        ...(updatedTable.activeOrder || selectedTable?.activeOrder || {}),
-        orderNumber: selectedTable?.activeOrder?.orderNumber || updatedTable.activeOrder?.orderNumber || `ORD-${Date.now()}`,
-        server: effectiveServerName,
-        openedAt: selectedTable?.activeOrder?.openedAt || updatedTable.activeOrder?.openedAt || new Date().toISOString(),
-        subAccounts,
-        items: updatedTable.activeOrder?.items || activeItems
-      }
-    };
-    await onRegisterPayment?.({
-      table: cloudTable,
-      invoice: finalInvoice,
-      paymentMethod,
-      total,
-      closeOrder: isPayingAll || remainingItems.length === 0,
-      items: activeItems.map(item => ({
-        name: item.name,
-        quantity: item.quantity,
-        menuItemId: item.id
-      }))
-    });
-
-    if (onEmitInvoice) {
-      onEmitInvoice(finalInvoice);
-    }
+    if (onSaveTable && selectedTable) await onSaveTable(updatedTable);
+    setOrderItems(serverResult.orderClosed ? [] : remainingItems.length > 0 ? remainingItems : orderItems);
+    if (onEmitInvoice) onEmitInvoice(finalInvoice);
   };
 
   const handleRetryEmission = () => {
@@ -1035,18 +1028,9 @@ Medio de Pago: ${paymentMethod}
               )}
 
               <div className="flex items-end pb-1">
-                <label htmlFor="serv10" className="flex items-center gap-2.5 px-3.5 py-2.5 w-full rounded-xl border border-stone-200 bg-stone-50 hover:bg-stone-100/70 cursor-pointer transition-colors">
-                  <input
-                    type="checkbox"
-                    id="serv10"
-                    checked={includeService10}
-                    onChange={(e) => setIncludeService10(e.target.checked)}
-                    className="rounded border-stone-300 text-[#588157] focus:ring-[#588157]"
-                  />
-                  <span className="text-xs font-bold text-stone-800">
-                    Incluir 10% Servicio de Mesa (Ley CR)
-                  </span>
-                </label>
+                <div className="px-3.5 py-2.5 w-full rounded-xl border border-stone-200 bg-stone-50 text-xs font-bold text-stone-700">
+                  Servicio 10%: {includeService10 ? 'incluido según configuración del restaurante' : 'desactivado según configuración del restaurante'}
+                </div>
               </div>
             </div>
 
