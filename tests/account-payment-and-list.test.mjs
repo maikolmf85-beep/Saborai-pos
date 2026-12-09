@@ -81,11 +81,47 @@ test('la cola procesa primero la mesa, después el pago y al final sus efectos c
   );
 });
 
-test('la lista de cuenta ocupa el espacio flexible del panel y conserva scroll de respaldo', async () => {
+test('la dependencia enlazada adelanta UPDATE_TABLE aunque PAYMENT tenga timestamp anterior', () => {
+  const items = [
+    {
+      id: 'payment-op', action: 'PAYMENT', payload: { orderNumber: 'ORD-1001' },
+      timestamp: '2026-12-08T04:00:00.000Z', tenantId: 'tenant-test', synced: false,
+      status: 'PENDING', dependsOnOperationId: 'order-op', description: 'Pago'
+    },
+    {
+      id: 'order-op', action: 'UPDATE_TABLE', payload: { activeOrder: { orderNumber: 'ORD-1001' } },
+      timestamp: '2026-12-08T04:00:01.000Z', tenantId: 'tenant-test', synced: false,
+      status: 'PENDING', description: 'Comanda'
+    }
+  ];
+
+  assert.deepEqual(
+    filterPendingItemsForTenant(items, 'tenant-test').map(item => item.id),
+    ['order-op', 'payment-op']
+  );
+});
+
+test('la lista de cuenta usa filas compactas, conserva scroll y deja disponibles sus controles', async () => {
   const orderTaking = await source('../src/components/OrderTaking.tsx');
 
-  assert.match(orderTaking, /flex-1 min-h-0 divide-y divide-stone-100 overflow-y-auto pr-1 mt-2/);
+  assert.match(orderTaking, /flex-1 min-h-0 divide-y divide-stone-100 overflow-y-auto pr-1 mt-1\.5/);
   assert.doesNotMatch(orderTaking, /max-h-\[380px\]/);
+  assert.match(orderTaking, /selectedOrderItems\.map\(\(item\) =>/);
+  assert.match(orderTaking, /aria-expanded=\{isExpanded\}/);
+  assert.match(orderTaking, /isExpanded && itemDetails/);
+  assert.match(orderTaking, /whitespace-pre-wrap break-words/);
+  assert.match(orderTaking, /handleUpdateQuantity\(item\.id, -1\)/);
+  assert.match(orderTaking, /handleUpdateQuantity\(item\.id, 1\)/);
+  assert.match(orderTaking, /handleOpenNotes\(item\)/);
+  assert.match(orderTaking, /setTransferringItem\(item\)/);
+  assert.match(orderTaking, /handleToggleQuickModifier\(item\.id, mod\)/);
+  assert.match(orderTaking, /item\.price \* item\.quantity/);
+  assert.match(orderTaking, /Math\.round\(iva13\)/);
+  assert.match(orderTaking, /Math\.round\(servicio10\)/);
+  assert.match(orderTaking, /Math\.round\(totalWithTaxes\)/);
   assert.match(orderTaking, /Total de esta Cuenta/);
+  assert.match(orderTaking, /Enviar Comanda/);
+  assert.match(orderTaking, /Cobrar Mesa/);
   assert.match(orderTaking, /Cobrar Cuenta/);
+  assert.match(orderTaking, /Factura Electrónica/);
 });

@@ -12,6 +12,7 @@ const OPERATIONAL_KEYS = [
   'current_terminal_id',
   'shifts_history',
   'shifts_map',
+  'shifts_protected_open',
   'printers_config_v2',
   'order_print_progress',
   'customers',

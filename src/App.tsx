@@ -1752,7 +1752,7 @@ export function App() {
     };
 
     await localDB.enqueueOfflineAction('UPDATE_TABLE', sale.table, `Mesa ${sale.table.name}: orden preparada para el pago`, tenant.id, tableOperationId);
-    await localDB.enqueueOfflineAction('PAYMENT', paymentPayload, 'Pago y cierre guardados para sincronización', tenant.id, paymentOperationId);
+    await localDB.enqueueOfflineAction('PAYMENT', paymentPayload, 'Pago y cierre guardados para sincronización', tenant.id, paymentOperationId, tableOperationId);
     await localDB.enqueueOfflineAction('DEDUCT_INVENTORY', inventoryPayload, 'Descuento de inventario guardado para sincronización', tenant.id, inventoryOperationId);
     await localDB.enqueueOfflineAction('EMIT_INVOICE', invoicePayload, 'Factura guardada para sincronización', tenant.id, invoiceOperationId);
 

@@ -4,6 +4,7 @@ import {
   Sparkles, 
   Plus, 
   Minus, 
+  ChevronDown,
   Trash2, 
   Send, 
   Search, 
@@ -82,6 +83,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
   
   const [selectedItemForNotes, setSelectedItemForNotes] = useState<string | null>(null);
   const [itemNoteText, setItemNoteText] = useState('');
+  const [expandedOrderItemId, setExpandedOrderItemId] = useState<string | null>(null);
 
   // Transfer item state
   const [transferringItem, setTransferringItem] = useState<TableItem | null>(null);
@@ -119,6 +121,8 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
   const stockPredictionsMap = new Map(stockPredictions.map(p => [p.itemId, p]));
 
   const currentDiner = subAccounts.find(s => s.id === selectedSubAccount) || subAccounts[0];
+
+  const selectedOrderItems = currentOrderItems.filter(i => i.subAccountId === selectedSubAccount);
 
   const categories = ['Todas', ...Array.from(new Set(menuItems.map(i => i.category)))];
 
@@ -1117,7 +1121,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
               <div>
                 <h3 className="text-base font-bold text-stone-900">Comanda en Vivo</h3>
                 <p className="text-xs text-stone-400">
-                  {currentOrderItems.filter(i => i.subAccountId === selectedSubAccount).length} ítems en esta cuenta
+                  {selectedOrderItems.length} ítems en esta cuenta
                 </p>
               </div>
 
@@ -1159,120 +1163,138 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
             </div>
 
             {/* Order Items List */}
-            <div className="flex-1 min-h-0 divide-y divide-stone-100 overflow-y-auto pr-1 mt-2">
-              {currentOrderItems.filter(i => i.subAccountId === selectedSubAccount).length === 0 ? (
-                <div className="py-16 text-center text-stone-400 space-y-2">
+            <div className="flex-1 min-h-0 divide-y divide-stone-100 overflow-y-auto pr-1 mt-1.5">
+              {selectedOrderItems.length === 0 ? (
+                <div className="py-10 text-center text-stone-400 space-y-2">
                   <p className="text-sm font-semibold">No hay platillos en esta cuenta</p>
                   <p className="text-xs">Toca cualquier platillo del menú para agregarlo.</p>
                 </div>
               ) : (
-                currentOrderItems.filter(i => i.subAccountId === selectedSubAccount).map((item) => (
-                  <div key={item.id} className="py-2.5 flex items-start justify-between gap-2 group">
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-bold text-xs text-stone-900 truncate">{item.name}</span>
-                        <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded-md bg-stone-100 text-stone-600 shrink-0">
-                          {item.dinerName || 'Mesa'}
-                        </span>
-                      </div>
+                selectedOrderItems.map((item) => {
+                  const isExpanded = expandedOrderItemId === item.id;
+                  const itemDetails = [
+                    item.notes ? `Nota: ${item.notes}` : '',
+                    item.selectedModifiers?.map(modifier => modifier.choiceName).join(', ') || ''
+                  ].filter(Boolean).join(' · ');
+                  const menuItem = menuItems.find(menu => menu.name === item.name);
+                  const modifierRecommendations = menuItem ? getConfiguredOrRecommendedModifiers(menuItem) : [];
 
-                      {item.notes && (
-                        <p className="text-[11px] text-amber-700 font-medium italic mt-0.5">
-                          Nota: {item.notes}
-                        </p>
-                      )}
-                      
-                      {item.selectedModifiers && item.selectedModifiers.length > 0 && (
-                        <p className="text-[10px] text-stone-500 font-medium leading-tight mt-0.5">
-                          {item.selectedModifiers.map(m => m.choiceName).join(', ')}
-                        </p>
-                      )}
-
-                      <div className="flex items-center gap-2 mt-1">
-                        <span className="text-[11px] text-stone-400">
-                          ₡{item.price.toLocaleString()} c/u
-                        </span>
-                        <button
-                          onClick={() => handleOpenNotes(item)}
-                          className="text-[10px] text-stone-400 hover:text-stone-700 underline"
-                        >
-                          {item.notes ? 'Editar nota' : '+ Nota'}
-                        </button>
-                        <button
-                          onClick={() => {
-                            setTransferringItem(item);
-                            setTransferQty(1);
-                          }}
-                          className="text-[10px] text-stone-400 hover:text-stone-700 underline flex items-center gap-0.5"
-                        >
-                          <ArrowRightLeft className="w-2.5 h-2.5" />
-                          <span>Mover</span>
-                        </button>
-                      </div>
-
-                      {/* One-touch Quick Modifier Chips */}
-                      <div className="flex flex-wrap gap-1 mt-1.5">
-                        {(() => {
-                          const menuItem = menuItems.find(menu => menu.name === item.name);
-                          if (!menuItem) return null;
-                          return getConfiguredOrRecommendedModifiers(menuItem).map((recommendation) => {
-                          const mod = recommendation.label;
-                          const isApplied = (item.notes || '').includes(mod);
-                          return (
+                  return (
+                    <div key={item.id} className="py-1.5 group">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-1">
+                            <span className="font-bold text-xs text-stone-900 truncate">{item.name}</span>
+                            <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-md bg-stone-100 text-stone-600 shrink-0">
+                              {item.dinerName || 'Mesa'}
+                            </span>
                             <button
-                              key={mod}
                               type="button"
-                              onClick={() => handleToggleQuickModifier(item.id, mod)}
-                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md border transition-all cursor-pointer ${
-                                isApplied
-                                  ? 'bg-amber-100 border-amber-300 text-amber-900 shadow-2xs'
-                                  : 'bg-stone-50 border-stone-200 text-stone-500 hover:bg-stone-100 hover:text-stone-800'
-                              }`}
-                              title={`${recommendation.reason}. Tocar para ${isApplied ? 'remover' : 'agregar'} "${mod}"`}
+                              onClick={() => setExpandedOrderItemId(isExpanded ? null : item.id)}
+                              aria-label={`${isExpanded ? 'Ocultar' : 'Mostrar'} opciones de ${item.name}`}
+                              aria-expanded={isExpanded}
+                              aria-controls={`order-item-options-${item.id}`}
+                              className="w-5 h-5 rounded-md text-stone-400 hover:text-stone-800 hover:bg-stone-100 flex items-center justify-center shrink-0"
                             >
-                              {mod}
+                              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isExpanded ? 'rotate-180' : ''}`} />
                             </button>
-                          );
-                          });
-                        })()}
+                          </div>
+                          <div className="flex items-center gap-1 min-w-0 text-[10px] leading-tight">
+                            <span className="text-stone-400 shrink-0">₡{item.price.toLocaleString()} c/u</span>
+                            {itemDetails && !isExpanded && (
+                              <span className="text-stone-500 truncate" title={itemDetails}>· {itemDetails}</span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <div className="flex items-center gap-0.5 bg-stone-100 rounded-lg p-0.5 border border-stone-200/80">
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateQuantity(item.id, -1)}
+                              aria-label={`Restar una unidad de ${item.name}`}
+                              className="w-6 h-6 rounded-md bg-white text-stone-700 hover:bg-stone-200 flex items-center justify-center transition-colors"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <span className="w-4 text-center text-[11px] font-bold text-stone-900">{item.quantity}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateQuantity(item.id, 1)}
+                              aria-label={`Agregar una unidad de ${item.name}`}
+                              className="w-6 h-6 rounded-md bg-white text-stone-700 hover:bg-stone-200 flex items-center justify-center transition-colors"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          </div>
+                          <span className="min-w-[3.75rem] text-right text-xs font-black text-stone-900">
+                            ₡{(item.price * item.quantity).toLocaleString()}
+                          </span>
+                        </div>
                       </div>
+                      {isExpanded && (
+                        <div id={`order-item-options-${item.id}`} className="mt-1.5 rounded-lg bg-stone-50 border border-stone-100 p-1.5">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenNotes(item)}
+                              className="text-[10px] text-stone-600 hover:text-stone-900 underline"
+                            >
+                              {item.notes ? 'Editar nota' : '+ Nota'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTransferringItem(item);
+                                setTransferQty(1);
+                              }}
+                              className="text-[10px] text-stone-600 hover:text-stone-900 underline flex items-center gap-0.5"
+                            >
+                              <ArrowRightLeft className="w-2.5 h-2.5" />
+                              <span>Mover a otra cuenta</span>
+                            </button>
+                          </div>
+                          {isExpanded && itemDetails && (
+                            <p className="mt-1 text-[10px] leading-snug text-stone-600 whitespace-pre-wrap break-words">
+                              {itemDetails}
+                            </p>
+                          )}
+                          {modifierRecommendations.length > 0 && (
+                            <div className="flex flex-wrap gap-1 mt-1.5">
+                              {modifierRecommendations.map(recommendation => {
+                                const mod = recommendation.label;
+                                const isApplied = (item.notes || '').includes(mod);
+                                return (
+                                  <button
+                                    key={mod}
+                                    type="button"
+                                    onClick={() => handleToggleQuickModifier(item.id, mod)}
+                                    className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md border transition-all cursor-pointer ${
+                                      isApplied
+                                        ? 'bg-amber-100 border-amber-300 text-amber-900 shadow-2xs'
+                                        : 'bg-white border-stone-200 text-stone-600 hover:bg-stone-100 hover:text-stone-900'
+                                    }`}
+                                    title={`${recommendation.reason}. Tocar para ${isApplied ? 'remover' : 'agregar'} "${mod}"`}
+                                  >
+                                    {mod}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-
-                    {/* Quantity Selector & Item Total */}
-                    <div className="flex flex-col items-end gap-1 shrink-0">
-                      <span className="text-xs font-black text-stone-900">
-                        ₡{(item.price * item.quantity).toLocaleString()}
-                      </span>
-
-                      <div className="flex items-center gap-1 bg-stone-100 rounded-xl p-0.5 border border-stone-200/80">
-                        <button
-                          onClick={() => handleUpdateQuantity(item.id, -1)}
-                          className="w-6 h-6 rounded-lg bg-white text-stone-700 hover:bg-stone-200 flex items-center justify-center transition-colors"
-                        >
-                          <Minus className="w-3 h-3" />
-                        </button>
-                        <span className="w-5 text-center text-xs font-bold text-stone-900">
-                          {item.quantity}
-                        </span>
-                        <button
-                          onClick={() => handleUpdateQuantity(item.id, 1)}
-                          className="w-6 h-6 rounded-lg bg-white text-stone-700 hover:bg-stone-200 flex items-center justify-center transition-colors"
-                        >
-                          <Plus className="w-3 h-3" />
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
 
           {/* Ticket Financial Totals & Primary Actions (Pinned to Bottom) */}
-          <div className="pt-3 mt-3 border-t border-stone-200 shrink-0 space-y-3">
-            <div className="space-y-1.5 text-xs text-stone-500">
+          <div className="pt-2 mt-2 border-t border-stone-200 shrink-0 space-y-2">
+            <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-stone-500">
               {/* Regime Indicator Badge */}
-              <div className="flex items-center justify-between pb-1.5 mb-1 border-b border-stone-100">
+              <div className="col-span-2 flex items-center justify-between pb-1 mb-0.5 border-b border-stone-100">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-stone-400">Régimen Fiscal</span>
                 <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
                   isSimplified 
@@ -1283,22 +1305,22 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
                 </span>
               </div>
 
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-1">
                 <span>Subtotal Neto</span>
-                <span className="font-semibold text-stone-800">₡{subtotal.toLocaleString()}</span>
+                <span className="font-semibold text-stone-800 shrink-0">₡{subtotal.toLocaleString()}</span>
               </div>
               {!isSimplified ? (
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-1">
                   <span>IVA 13% (Hacienda CR)</span>
-                  <span className="font-semibold text-stone-800">₡{Math.round(iva13).toLocaleString()}</span>
+                  <span className="font-semibold text-stone-800 shrink-0">₡{Math.round(iva13).toLocaleString()}</span>
                 </div>
               ) : (
-                <div className="flex items-center justify-between text-emerald-800">
+                <div className="flex items-center justify-between gap-1 text-emerald-800">
                   <span className="text-[11px]">IVA 0% (Régimen Simplificado CR)</span>
-                  <span className="font-semibold text-xs">₡0</span>
+                  <span className="font-semibold text-xs shrink-0">₡0</span>
                 </div>
               )}
-              <div className="flex items-center justify-between">
+              <div className="col-span-2 flex items-center justify-between gap-1">
                 <span className="flex items-center gap-1">
                   <span>Servicio 10% de Mesa</span>
                   <span className="text-[10px] font-semibold text-stone-400">(Ley 4946)</span>
@@ -1306,7 +1328,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
                 <span className="font-semibold text-stone-800">₡{Math.round(servicio10).toLocaleString()}</span>
               </div>
 
-              <div className="flex items-baseline justify-between pt-2 border-t border-stone-200">
+              <div className="col-span-2 flex items-baseline justify-between pt-1.5 border-t border-stone-200">
                 <span className="text-sm font-black text-stone-900">Total de esta Cuenta</span>
                 <span className="text-xl font-black text-stone-900">
                   ₡{Math.round(totalWithTaxes).toLocaleString()}
@@ -1315,12 +1337,12 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
             </div>
 
             {/* Action Buttons (2x2 Grid) */}
-            <div className="grid grid-cols-2 gap-2 pt-1">
+            <div className="grid grid-cols-2 gap-1.5 pt-0.5">
               {/* Row 1 */}
               <button
                 onClick={handleSaveAndNotifyKitchen}
                 disabled={currentOrderItems.length === 0 || isSendingOrder}
-                className="w-full py-2 bg-stone-900 text-white hover:bg-stone-800 disabled:opacity-40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-xs"
+                className="w-full py-1.5 bg-stone-900 text-white hover:bg-stone-800 disabled:opacity-40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-xs"
               >
                 <Send className="w-3.5 h-3.5 text-[#a9b994]" />
                 <span>{isSendingOrder ? 'Enviando…' : 'Enviar Comanda'}</span>
@@ -1329,7 +1351,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
               <button
                 onClick={() => handleOpenPayment('ALL')}
                 disabled={currentOrderItems.length === 0}
-                className="w-full py-2 bg-slate-700 text-white hover:bg-slate-600 disabled:opacity-40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-xs"
+                className="w-full py-1.5 bg-slate-700 text-white hover:bg-slate-600 disabled:opacity-40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-xs"
               >
                 <Wallet className="w-3.5 h-3.5 text-slate-300" />
                 <span>Cobrar Mesa</span>
@@ -1338,8 +1360,8 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
               {/* Row 2 */}
               <button
                 onClick={() => handleOpenPayment(selectedSubAccount, currentDiner.name)}
-                disabled={currentOrderItems.filter(i => i.subAccountId === selectedSubAccount).length === 0}
-                className="w-full py-2 bg-[#588157] text-white hover:bg-[#476c46] disabled:opacity-40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-xs"
+                disabled={selectedOrderItems.length === 0}
+                className="w-full py-1.5 bg-[#588157] text-white hover:bg-[#476c46] disabled:opacity-40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-xs"
               >
                 <Wallet className="w-3.5 h-3.5 text-[#a9b994]" />
                 <span>Cobrar Cuenta</span>
@@ -1349,7 +1371,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
                 <button
                   onClick={() => onDirectInvoice(table)}
                   disabled={currentOrderItems.length === 0}
-                  className="w-full py-2 bg-stone-100 text-stone-700 hover:bg-stone-200 border border-stone-200 disabled:opacity-40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-xs"
+                  className="w-full py-1.5 bg-stone-100 text-stone-700 hover:bg-stone-200 border border-stone-200 disabled:opacity-40 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-xs"
                 >
                   <ReceiptText className="w-3.5 h-3.5 text-stone-500" />
                   <span className="truncate px-1">{isSimplified ? 'Tiquete Simple' : 'Factura Electrónica'}</span>
@@ -1363,7 +1385,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
               onClick={handleManualReprint}
               disabled={currentOrderItems.length === 0 || isReprintingOrder || isSendingOrder}
               title="Imprime de nuevo la comanda completa; puede duplicar platos en cocina o bar."
-              className="w-full py-2 bg-white text-stone-700 hover:bg-stone-100 disabled:opacity-40 border border-stone-300 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5"
+              className="w-full py-1.5 bg-white text-stone-700 hover:bg-stone-100 disabled:opacity-40 border border-stone-300 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5"
             >
               <Printer className="w-3.5 h-3.5 text-stone-500" />
               <span>{isReprintingOrder ? 'Reimprimiendo…' : 'Reimprimir comanda completa'}</span>

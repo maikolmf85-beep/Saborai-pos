@@ -17,8 +17,10 @@ import { auditService } from './auditService';
 import { cashControlCloudService } from './cashControlCloudService';
 import { deleteCashRegisterFromState } from './cashRegisterDeletion';
 import { commitAfterCloudConfirmation } from './cashShiftCloudPersistence';
+import { preserveProtectedRealtimeShifts, reconcileCloudShiftsWithProtectedOpens } from './cashShiftStateReconciliation';
 
 const TENANT_KEY_ACTIVE_SHIFTS_MAP = 'shifts_map';
+const TENANT_KEY_PROTECTED_OPEN_SHIFTS = 'shifts_protected_open';
 const TENANT_KEY_CURRENT_TERMINAL_ID = 'current_terminal_id';
 const TENANT_KEY_CASH_REGISTERS = 'cash_registers';
 const TENANT_KEY_SHIFTS_HISTORY = 'shifts_history';
@@ -41,6 +43,7 @@ class CashShiftService {
   private registers: CashRegister[] = [];
   private currentTerminalId: string = '';
   private activeShiftsMap: Record<string, CashShift> = {}; // key: registerId (e.g. 'caja-01')
+  private protectedOpenShiftIds: Record<string, string> = {};
   private shiftsHistory: CashShift[] = [];
   private tenantId: string | null = null;
   private cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -99,6 +102,7 @@ class CashShiftService {
     this.registers = [...DEFAULT_REGISTERS];
     this.currentTerminalId = this.registers[0].id;
     this.activeShiftsMap = {};
+    this.protectedOpenShiftIds = {};
     this.shiftsHistory = [];
   }
 
@@ -124,6 +128,12 @@ class CashShiftService {
 
       // 3. Load active shifts map
       this.activeShiftsMap = getTenantItem<Record<string, CashShift>>(TENANT_KEY_ACTIVE_SHIFTS_MAP, this.tenantId) || {};
+      const storedProtectedOpenShifts = getTenantItem<Record<string, string>>(TENANT_KEY_PROTECTED_OPEN_SHIFTS, this.tenantId) || {};
+      this.protectedOpenShiftIds = Object.fromEntries(
+        Object.entries(storedProtectedOpenShifts).filter(([registerId, shiftId]) =>
+          this.activeShiftsMap[registerId]?.id === shiftId && this.activeShiftsMap[registerId]?.status === 'OPEN'
+        )
+      );
 
       // 4. Load shifts history
       this.shiftsHistory = getTenantItem<CashShift[]>(TENANT_KEY_SHIFTS_HISTORY, this.tenantId) || [];
@@ -140,6 +150,7 @@ class CashShiftService {
       setTenantItem(TENANT_KEY_CASH_REGISTERS, this.registers, this.tenantId);
       setTenantItem(TENANT_KEY_CURRENT_TERMINAL_ID, this.currentTerminalId, this.tenantId);
       setTenantItem(TENANT_KEY_ACTIVE_SHIFTS_MAP, this.activeShiftsMap, this.tenantId);
+      setTenantItem(TENANT_KEY_PROTECTED_OPEN_SHIFTS, this.protectedOpenShiftIds, this.tenantId);
       setTenantItem(TENANT_KEY_SHIFTS_HISTORY, this.shiftsHistory, this.tenantId);
       if (syncCloud) this.queueCloudSync();
     } catch (e) {
@@ -282,7 +293,11 @@ class CashShiftService {
   // --- Active Shifts Management (Per Register) ---
 
   syncShiftsMap(incomingMap: Record<string, CashShift>): void {
-    this.activeShiftsMap = incomingMap;
+    this.activeShiftsMap = preserveProtectedRealtimeShifts(
+      incomingMap,
+      this.activeShiftsMap,
+      this.protectedOpenShiftIds
+    );
     this.saveToStorage();
   }
 
@@ -438,6 +453,7 @@ class CashShiftService {
     };
 
     this.activeShiftsMap[targetRegisterId] = newShift;
+    this.protectedOpenShiftIds[targetRegisterId] = newShift.id;
     this.saveToStorage();
     auditService.record({
       tenantId: newShift.tenantId,
@@ -608,7 +624,15 @@ class CashShiftService {
           this.cloudHydrating = true;
           try {
             this.registers = state.registers;
-            this.activeShiftsMap = state.activeShiftsMap;
+            const reconciledShifts = reconcileCloudShiftsWithProtectedOpens({
+              cloudActiveShiftsMap: state.activeShiftsMap,
+              localActiveShiftsMap: this.activeShiftsMap,
+              cloudShiftsHistory: state.shiftsHistory,
+              cloudRegisterIds: new Set(state.registers.map(register => register.id)),
+              protectedOpenShiftIds: this.protectedOpenShiftIds
+            });
+            this.activeShiftsMap = reconciledShifts.activeShiftsMap;
+            this.protectedOpenShiftIds = reconciledShifts.protectedOpenShiftIds;
             this.shiftsHistory = state.shiftsHistory;
             if (state.currentTerminalId && this.registers.some(register => register.id === state.currentTerminalId)) {
               this.currentTerminalId = state.currentTerminalId;
@@ -730,6 +754,9 @@ class CashShiftService {
     };
     const commitClosedShift = (closedShift: CashShift) => {
       this.shiftsHistory = [closedShift, ...this.shiftsHistory.filter(item => item.id !== closedShift.id)];
+      if (this.protectedOpenShiftIds[targetRegisterId] === closedShift.id) {
+        delete this.protectedOpenShiftIds[targetRegisterId];
+      }
       delete this.activeShiftsMap[targetRegisterId];
       this.saveToStorage(false);
       return { closedShift, zReport: this.generateZReport(closedShift) };

@@ -363,6 +363,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
       table.activeOrder?.orderNumber || '',
       subAccountId
     );
+    const tableOperationId = buildInvoiceEffectOperationId(tenant.id, generatedClave, 'UPDATE_TABLE');
     const inventoryItems = items.map(item => ({
       menuItemId: item.id,
       name: item.name,
@@ -376,7 +377,7 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         table,
         `Mesa ${table.name}: preparar orden antes de registrar el pago`,
         tenant.id,
-        buildInvoiceEffectOperationId(tenant.id, generatedClave, 'UPDATE_TABLE')
+        tableOperationId
       );
       await localDB.enqueueOfflineAction(
         'PAYMENT',
@@ -392,7 +393,8 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         },
         `Pago pendiente de confirmación para ${table.name || 'Mesa'}`,
         tenant.id,
-        paymentOperationId
+        paymentOperationId,
+        tableOperationId
       );
     } catch (error) {
       onNotify?.({
@@ -425,6 +427,9 @@ export const QuickPaymentModal: React.FC<QuickPaymentModalProps> = ({
         }
         if (paymentAction?.status === 'FAILED') {
           throw new Error(paymentAction.lastError || 'El servidor rechazó la validación del saldo.');
+        }
+        if (paymentAction?.status === 'PENDING' && paymentAction.lastError) {
+          throw new Error(paymentAction.lastError);
         }
         await new Promise(resolve => setTimeout(resolve, 100));
       }

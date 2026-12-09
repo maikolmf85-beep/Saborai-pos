@@ -29,6 +29,7 @@ export interface OfflineSyncQueueItem {
   nextAttemptAt?: string;
   lastError?: string;
   serverResult?: unknown;
+  dependsOnOperationId?: string;
   description: string;
 }
 
@@ -42,9 +43,69 @@ const SYNC_ACTION_PRIORITY: Record<OfflineSyncQueueItem['action'], number> = {
 
 export function filterPendingItemsForTenant(items: OfflineSyncQueueItem[], tenantId: string): OfflineSyncQueueItem[] {
   if (!tenantId) return [];
-  return items
-    .filter(item => item.tenantId === tenantId && item.status !== 'SYNCED' && !item.synced)
-    .sort((a, b) => a.timestamp.localeCompare(b.timestamp) || SYNC_ACTION_PRIORITY[a.action] - SYNC_ACTION_PRIORITY[b.action]);
+  const tenantItems = items.filter(item => item.tenantId === tenantId);
+  const latestUpdateByOrder = new Map<string, OfflineSyncQueueItem>();
+  tenantItems.forEach(candidate => {
+    if (candidate.action !== 'UPDATE_TABLE') return;
+    const orderNumber = typeof candidate.payload?.activeOrder?.orderNumber === 'string'
+      ? candidate.payload.activeOrder.orderNumber.trim()
+      : '';
+    if (!orderNumber) return;
+    const existing = latestUpdateByOrder.get(orderNumber);
+    if (!existing || candidate.timestamp.localeCompare(existing.timestamp) > 0
+      || (candidate.timestamp === existing.timestamp && candidate.id.localeCompare(existing.id) > 0)) {
+      latestUpdateByOrder.set(orderNumber, candidate);
+    }
+  });
+
+  const pendingItems = tenantItems.filter(item => item.status !== 'SYNCED' && !item.synced);
+  const latestPendingUpdateByOrder = new Map<string, OfflineSyncQueueItem>();
+  pendingItems.forEach(candidate => {
+    if (candidate.action !== 'UPDATE_TABLE') return;
+    const orderNumber = typeof candidate.payload?.activeOrder?.orderNumber === 'string'
+      ? candidate.payload.activeOrder.orderNumber.trim()
+      : '';
+    if (!orderNumber) return;
+    const existing = latestPendingUpdateByOrder.get(orderNumber);
+    if (!existing || candidate.timestamp.localeCompare(existing.timestamp) > 0
+      || (candidate.timestamp === existing.timestamp && candidate.id.localeCompare(existing.id) > 0)) {
+      latestPendingUpdateByOrder.set(orderNumber, candidate);
+    }
+  });
+
+  const orderedItems = pendingItems.map(item => {
+    if (item.action !== 'PAYMENT') return item;
+    const orderNumber = typeof item.payload?.orderNumber === 'string' ? item.payload.orderNumber.trim() : '';
+    if (!orderNumber) return item;
+    const matchingUpdate = latestPendingUpdateByOrder.get(orderNumber) || latestUpdateByOrder.get(orderNumber);
+    return matchingUpdate ? { ...item, dependsOnOperationId: matchingUpdate.id } : item;
+  });
+
+  orderedItems.sort((a, b) => a.timestamp.localeCompare(b.timestamp) || SYNC_ACTION_PRIORITY[a.action] - SYNC_ACTION_PRIORITY[b.action]);
+  for (let index = 0; index < orderedItems.length; index += 1) {
+    const item = orderedItems[index];
+    if (item.action !== 'PAYMENT') continue;
+    const orderNumber = typeof item.payload?.orderNumber === 'string' ? item.payload.orderNumber.trim() : '';
+    if (!orderNumber) continue;
+    const updatesAfterPayment = orderedItems.filter(candidate => {
+      if (candidate.action !== 'UPDATE_TABLE') return false;
+      const candidateOrderNumber = typeof candidate.payload?.activeOrder?.orderNumber === 'string'
+        ? candidate.payload.activeOrder.orderNumber.trim()
+        : '';
+      return candidateOrderNumber === orderNumber && orderedItems.indexOf(candidate) > index;
+    });
+    if (updatesAfterPayment.length === 0) continue;
+
+    const updateIds = new Set(updatesAfterPayment.map(update => update.id));
+    const updatesToMove = orderedItems.filter(candidate => updateIds.has(candidate.id));
+    for (let candidateIndex = orderedItems.length - 1; candidateIndex >= 0; candidateIndex -= 1) {
+      if (updateIds.has(orderedItems[candidateIndex].id)) orderedItems.splice(candidateIndex, 1);
+    }
+    const paymentIndex = orderedItems.findIndex(candidate => candidate.id === item.id);
+    orderedItems.splice(paymentIndex, 0, ...updatesToMove);
+    index = orderedItems.findIndex(candidate => candidate.id === item.id);
+  }
+  return orderedItems;
 }
 
 export class SaboraiLocalDB {
@@ -196,7 +257,7 @@ export class SaboraiLocalDB {
     });
   }
 
-  async enqueueOfflineAction(action: OfflineSyncQueueItem['action'], payload: any, description?: string, tenantId?: string, stableOperationId?: string): Promise<void> {
+  async enqueueOfflineAction(action: OfflineSyncQueueItem['action'], payload: any, description?: string, tenantId?: string, stableOperationId?: string, dependsOnOperationId?: string): Promise<void> {
     const operationId = stableOperationId || `sync_${Date.now()}_${globalThis.crypto?.randomUUID?.() || Math.random().toString(36).substring(2, 10)}`;
     const actorUserId = typeof localStorage !== 'undefined' ? localStorage.getItem('saborai_account_user_id') || undefined : undefined;
     const actorEmployeeId = typeof localStorage !== 'undefined' ? localStorage.getItem('saborai_employee_id') : null;
@@ -211,6 +272,7 @@ export class SaboraiLocalDB {
       synced: false,
       status: 'PENDING',
       attemptCount: 0,
+      ...(action === 'PAYMENT' && dependsOnOperationId ? { dependsOnOperationId } : {}),
       description: description || `Operación ${action} almacenada en memoria local`
     };
 
@@ -281,17 +343,19 @@ export class SaboraiLocalDB {
     await this.saveItem('sync_queue', item);
   }
 
-  private async markFailed(item: OfflineSyncQueueItem, message: string): Promise<void> {
+  private async markFailed(item: OfflineSyncQueueItem, message: string): Promise<OfflineSyncQueueItem> {
     const attemptCount = (item.attemptCount || 0) + 1;
     const delayMs = Math.min(15 * 60 * 1000, 2 ** Math.min(attemptCount, 8) * 1000);
-    await this.updateQueueItem({
+    const failedItem: OfflineSyncQueueItem = {
       ...item,
       status: 'FAILED',
       synced: false,
       attemptCount,
       nextAttemptAt: new Date(Date.now() + delayMs).toISOString(),
       lastError: message
-    });
+    };
+    await this.updateQueueItem(failedItem);
+    return failedItem;
   }
 
   async syncAllPending(tenantId = this.activeTenantId ?? ''): Promise<{ syncedCount: number; failedCount: number; remainingCount: number }> {
@@ -300,7 +364,12 @@ export class SaboraiLocalDB {
       return { syncedCount: 0, failedCount: 0, remainingCount: await this.getPendingCount(tenantId) };
     }
     this.syncInFlight = true;
-    const pending = await this.getPendingItems(tenantId);
+    const queueItems = await this.getAllItems<OfflineSyncQueueItem>('sync_queue');
+    const pending = filterPendingItemsForTenant(queueItems, tenantId);
+    const queueById = new Map(
+      queueItems.filter(item => item.tenantId === tenantId).map(item => [item.id, item] as const)
+    );
+    pending.forEach(item => queueById.set(item.id, item));
     if (!this.isOnline() || pending.length === 0) {
       this.syncInFlight = false;
       return { syncedCount: 0, failedCount: 0, remainingCount: pending.length };
@@ -322,22 +391,90 @@ export class SaboraiLocalDB {
     let failedCount = 0;
     for (const originalItem of pending) {
       if (!originalItem.actorUserId || !originalItem.tenantId) {
-        await this.updateQueueItem({
+        const failedItem: OfflineSyncQueueItem = {
           ...originalItem,
           status: 'FAILED',
           synced: false,
           lastError: 'No se puede verificar el tenant o la identidad original de esta operación. Se conserva localmente y no se enviará automáticamente.'
-        });
+        };
+        await this.updateQueueItem(failedItem);
+        queueById.set(failedItem.id, failedItem);
         failedCount += 1;
         continue;
       }
       if (originalItem.actorUserId !== accountUserId
         || (originalItem.actorEmployeeId || null) !== (employeeId || null)
         || originalItem.tenantId !== activeTenantId) continue;
+
+      if (originalItem.action === 'PAYMENT') {
+        const dependency = originalItem.dependsOnOperationId
+          ? queueById.get(originalItem.dependsOnOperationId)
+          : undefined;
+        const dependencyResult = dependency?.serverResult as { orderId?: unknown } | undefined;
+        const paymentOrderNumber = typeof originalItem.payload?.orderNumber === 'string'
+          ? originalItem.payload.orderNumber.trim()
+          : '';
+        const latestQueueSnapshot = await this.getAllItems<OfflineSyncQueueItem>('sync_queue');
+        const hasUnresolvedOrderUpdate = latestQueueSnapshot.some(candidate => {
+          if (candidate.action !== 'UPDATE_TABLE' || candidate.tenantId !== tenantId
+            || candidate.status === 'SYNCED' || candidate.synced) return false;
+          const candidateOrderNumber = typeof candidate.payload?.activeOrder?.orderNumber === 'string'
+            ? candidate.payload.activeOrder.orderNumber.trim()
+            : '';
+          return paymentOrderNumber.length > 0 && candidateOrderNumber === paymentOrderNumber;
+        });
+        if (hasUnresolvedOrderUpdate) {
+          const blockedItem: OfflineSyncQueueItem = {
+            ...originalItem,
+            status: 'PENDING',
+            synced: false,
+            nextAttemptAt: undefined,
+            lastError: 'Cobro retenido: hay una actualización de la comanda pendiente; no se envió el pago.'
+          };
+          await this.updateQueueItem(blockedItem);
+          queueById.set(blockedItem.id, blockedItem);
+          continue;
+        }
+        const dependencyOrderNumber = typeof dependency?.payload?.activeOrder?.orderNumber === 'string'
+          ? dependency.payload.activeOrder.orderNumber.trim()
+          : '';
+        const orderConfirmed = dependency?.action === 'UPDATE_TABLE'
+          && dependency.tenantId === tenantId
+          && dependency.status === 'SYNCED'
+          && paymentOrderNumber.length > 0
+          && dependencyOrderNumber === paymentOrderNumber
+          && typeof dependencyResult?.orderId === 'string'
+          && dependencyResult.orderId.length > 0;
+
+        if (!orderConfirmed) {
+          const reason = !originalItem.dependsOnOperationId
+            ? 'Cobro retenido: no se encontró una operación de comanda asociada; no se envió el pago.'
+            : !dependency
+              ? 'Cobro retenido: no se encontró la operación de comanda requerida; no se envió el pago.'
+              : 'Cobro retenido: la comanda aún no está confirmada en la nube. No se envió el pago.';
+          const blockedItem: OfflineSyncQueueItem = {
+            ...originalItem,
+            status: 'PENDING',
+            synced: false,
+            nextAttemptAt: undefined,
+            lastError: reason
+          };
+          await this.updateQueueItem(blockedItem);
+          queueById.set(blockedItem.id, blockedItem);
+          continue;
+        }
+      }
+
       if (originalItem.nextAttemptAt && new Date(originalItem.nextAttemptAt).getTime() > Date.now()) continue;
 
-      const processingItem: OfflineSyncQueueItem = { ...originalItem, status: 'PROCESSING' };
+      const processingItem: OfflineSyncQueueItem = {
+        ...originalItem,
+        status: 'PROCESSING',
+        nextAttemptAt: undefined,
+        lastError: undefined
+      };
       await this.updateQueueItem(processingItem);
+      queueById.set(processingItem.id, processingItem);
       try {
         const response = await fetch('/api/offline/sync', {
           method: 'POST',
@@ -355,17 +492,20 @@ export class SaboraiLocalDB {
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.error || `Error HTTP ${response.status}`);
 
-        await this.updateQueueItem({
+        const syncedItem: OfflineSyncQueueItem = {
           ...processingItem,
           status: 'SYNCED',
           synced: true,
           serverResult: data.result,
           lastError: undefined,
           nextAttemptAt: undefined
-        });
+        };
+        await this.updateQueueItem(syncedItem);
+        queueById.set(syncedItem.id, syncedItem);
         syncedCount += 1;
       } catch (error: any) {
-        await this.markFailed(processingItem, error?.message || 'No se pudo sincronizar la operación.');
+        const failedItem = await this.markFailed(processingItem, error?.message || 'No se pudo sincronizar la operación.');
+        queueById.set(failedItem.id, failedItem);
         failedCount += 1;
       }
     }
