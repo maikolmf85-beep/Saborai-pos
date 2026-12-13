@@ -1,8 +1,8 @@
 import type { ElectronicInvoiceCR, Table } from '../types';
 import { buildOrderPaymentOperationId } from './paymentOrder';
-import type { TableAccountTransferPayload } from './tableAccountTransfer';
+import type { AuthoritativeTableState, TableAccountTransferPayload } from './tableAccountTransfer';
 
-export type PosCloudAction = 'UPDATE_TABLE' | 'TRANSFER_TABLE_ACCOUNT' | 'PAYMENT' | 'DEDUCT_INVENTORY' | 'EMIT_INVOICE';
+export type PosCloudAction = 'UPDATE_TABLE' | 'TRANSFER_TABLE_ACCOUNT' | 'RECONCILE_TABLE_STATE' | 'PAYMENT' | 'DEDUCT_INVENTORY' | 'EMIT_INVOICE';
 
 export interface OrderPaymentServerResult {
   orderClosed: boolean;
@@ -113,6 +113,15 @@ class PosCloudService {
 
   async transferTableAccount(tenantId: string, payload: TableAccountTransferPayload, operationId: string): Promise<unknown> {
     return this.syncOperation('TRANSFER_TABLE_ACCOUNT', payload as unknown as Record<string, unknown>, tenantId, operationId);
+  }
+
+  async readAuthoritativeTableState(tenantId: string, branchId: string): Promise<AuthoritativeTableState> {
+    return this.syncOperation<AuthoritativeTableState>(
+      'RECONCILE_TABLE_STATE',
+      { branchId },
+      tenantId,
+      createOperationId('RECONCILE_TABLE_STATE')
+    );
   }
 }
 

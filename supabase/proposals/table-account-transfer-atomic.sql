@@ -1,15 +1,22 @@
 -- PROPUESTA NO APLICADA: requiere aprobación explícita antes de ejecutar en Supabase.
 -- Dependencias:
---   * 20261017000000_pos_core.sql: pos_branches, pos_tables, pos_orders, pos_audit_events.
+--   * 20261017000000_pos_core.sql: pgcrypto, pos_branches, pos_tables, pos_orders y pos_audit_events.
 --   * 20261021010000_offline_sync.sql: índice único tenant/request_id para reintentos.
 --   * 20261026000000_phase8_central_cash_registers.sql: linked_zones en pos_cash_registers.
 --   * 20261028210000_pos_employee_sessions.sql: actor_employee_id en pos_audit_events.
+--   * Debe existir public.pos_employees, referenciada por actor_employee_id.
 -- Esta propuesta no crea migración ejecutable ni se aplica en este alcance.
--- La llamada única a esta función libera origen, asigna destino y mueve la relación
--- de la orden en una transacción PostgreSQL; pagos, partidas y su progreso quedan ligados
--- al mismo order_id y no se modifican.
+-- La huella SHA-256 comparte con cliente/API el formato length-prefixed UTF-8:
+-- tenantId, operationId, orderNumber, branchCode y todos los campos de ambas mesas.
+-- Coordenadas/rotación se redondean a seis decimales antes del hash.
 
-create or replace function public.transfer_pos_table_account(
+begin;
+
+-- Retirar el overload anterior si existe; DROP elimina también sus grants y no
+-- falla cuando un entorno aún no tenía esa firma.
+drop function if exists public.transfer_pos_table_account(uuid, text, uuid, uuid, text, text, jsonb, jsonb);
+
+create function public.transfer_pos_table_account(
   p_tenant_id uuid,
   p_operation_id text,
   p_actor_user_id uuid,
@@ -17,7 +24,8 @@ create or replace function public.transfer_pos_table_account(
   p_order_number text,
   p_branch_code text,
   p_source_table jsonb,
-  p_destination_table jsonb
+  p_destination_table jsonb,
+  p_fingerprint text
 )
 returns jsonb
 language plpgsql
@@ -28,6 +36,9 @@ declare
   v_branch_id uuid;
   v_order_id uuid;
   v_order_branch_id uuid;
+  v_order_table_id uuid;
+  v_requested_source_table_id uuid;
+  v_requested_destination_table_id uuid;
   v_source_table_id uuid;
   v_destination_table_id uuid;
   v_source_status text;
@@ -35,18 +46,23 @@ declare
   v_destination_status text;
   v_source_table_number integer;
   v_destination_table_number integer;
+  v_source_seats integer;
   v_destination_seats integer;
   v_source_name text;
   v_source_zone text;
   v_destination_name text;
   v_destination_zone text;
+  v_source_position jsonb;
+  v_destination_position jsonb;
   v_target_count integer;
   v_open_order_count integer;
   v_existing_action text;
   v_existing_metadata jsonb;
-  v_fingerprint text;
+  v_fingerprint_input text;
+  v_expected_fingerprint text;
   v_result jsonb;
-  v_position jsonb;
+  v_first_lock_number integer;
+  v_second_lock_number integer;
 begin
   if p_tenant_id is null
      or p_actor_user_id is null
@@ -56,41 +72,113 @@ begin
      or length(p_order_number) > 80
      or nullif(btrim(p_branch_code), '') is null
      or btrim(p_branch_code) !~ '^[0-9]{3}$'
+     or p_fingerprint is null
+     or p_fingerprint !~ '^[0-9a-f]{64}$'
      or p_source_table is null
      or p_destination_table is null
      or jsonb_typeof(p_source_table) is distinct from 'object'
-     or jsonb_typeof(p_destination_table) is distinct from 'object' then
-    raise exception 'La solicitud de traslado no es válida.' using errcode = '22023';
+     or jsonb_typeof(p_destination_table) is distinct from 'object'
+     or jsonb_object_length(p_source_table) <> 9
+     or jsonb_object_length(p_destination_table) <> 9 then
+    raise exception 'La solicitud completa o su fingerprint no son válidos.' using errcode = '22023';
   end if;
 
-  v_source_name := nullif(btrim(p_source_table->>'name'), '');
-  v_source_zone := nullif(btrim(p_source_table->>'zone'), '');
-  v_destination_name := nullif(btrim(p_destination_table->>'name'), '');
-  v_destination_zone := nullif(btrim(p_destination_table->>'zone'), '');
-  if nullif(btrim(p_source_table->>'id'), '') is null
-     or nullif(btrim(p_destination_table->>'id'), '') is null
-     or p_source_table->>'id' = p_destination_table->>'id'
-     or v_source_name is null or v_source_zone is null
-     or v_destination_name is null or v_destination_zone is null
-     or length(v_source_name) > 120 or length(v_source_zone) > 120
-     or length(v_destination_name) > 120 or length(v_destination_zone) > 120
+  if p_actor_employee_id is not null and not exists (
+    select 1
+      from public.pos_employees e
+     where e.id = p_actor_employee_id
+       and e.tenant_id = p_tenant_id
+       and e.is_active = true
+  ) then
+    raise exception 'El empleado actor no pertenece al restaurante o está inactivo.' using errcode = '22023';
+  end if;
+
+  if not (p_source_table ?& array['id', 'number', 'name', 'zone', 'seats', 'shape', 'x', 'y', 'rotation'])
+     or not (p_destination_table ?& array['id', 'number', 'name', 'zone', 'seats', 'shape', 'x', 'y', 'rotation'])
+     or coalesce(p_source_table->>'id', '') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+     or coalesce(p_destination_table->>'id', '') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+     or jsonb_typeof(p_source_table->'number') is distinct from 'number'
+     or jsonb_typeof(p_destination_table->'number') is distinct from 'number'
      or coalesce(p_source_table->>'number', '') !~ '^[1-9][0-9]{0,5}$'
      or coalesce(p_destination_table->>'number', '') !~ '^[1-9][0-9]{0,5}$'
-     or coalesce(p_destination_table->>'seats', '') !~ '^[1-9][0-9]?$' then
-    raise exception 'Los datos de las mesas no son válidos.' using errcode = '22023';
-  end if;
-  v_destination_table_number := (p_destination_table->>'number')::integer;
-  v_destination_seats := (p_destination_table->>'seats')::integer;
-  if v_destination_seats > 50 then
-    raise exception 'La capacidad de la mesa destino no es válida.' using errcode = '22023';
+     or jsonb_typeof(p_source_table->'seats') is distinct from 'number'
+     or jsonb_typeof(p_destination_table->'seats') is distinct from 'number'
+     or coalesce(p_source_table->>'seats', '') !~ '^[1-9][0-9]?$'
+     or coalesce(p_destination_table->>'seats', '') !~ '^[1-9][0-9]?$'
+     or jsonb_typeof(p_source_table->'x') is distinct from 'number'
+     or jsonb_typeof(p_source_table->'y') is distinct from 'number'
+     or jsonb_typeof(p_source_table->'rotation') is distinct from 'number'
+     or jsonb_typeof(p_destination_table->'x') is distinct from 'number'
+     or jsonb_typeof(p_destination_table->'y') is distinct from 'number'
+     or jsonb_typeof(p_destination_table->'rotation') is distinct from 'number'
+     or jsonb_typeof(p_source_table->'name') is distinct from 'string'
+     or jsonb_typeof(p_source_table->'zone') is distinct from 'string'
+     or jsonb_typeof(p_destination_table->'name') is distinct from 'string'
+     or jsonb_typeof(p_destination_table->'zone') is distinct from 'string'
+     or jsonb_typeof(p_source_table->'shape') is distinct from 'string'
+     or jsonb_typeof(p_destination_table->'shape') is distinct from 'string'
+     or p_source_table->>'shape' not in ('square', 'round', 'bar')
+     or p_destination_table->>'shape' not in ('square', 'round', 'bar')
+     or (p_source_table->>'x')::numeric not between 0 and 100
+     or (p_source_table->>'y')::numeric not between 0 and 100
+     or abs((p_source_table->>'rotation')::numeric) > 3600
+     or (p_destination_table->>'x')::numeric not between 0 and 100
+     or (p_destination_table->>'y')::numeric not between 0 and 100
+     or abs((p_destination_table->>'rotation')::numeric) > 3600
+     or (p_source_table->>'seats')::integer > 50
+     or (p_destination_table->>'seats')::integer > 50
+     or nullif(btrim(p_source_table->>'name'), '') is null
+     or nullif(btrim(p_source_table->>'zone'), '') is null
+     or nullif(btrim(p_destination_table->>'name'), '') is null
+     or nullif(btrim(p_destination_table->>'zone'), '') is null
+     or length(btrim(p_source_table->>'name')) > 120
+     or length(btrim(p_source_table->>'zone')) > 120
+     or length(btrim(p_destination_table->>'name')) > 120
+     or length(btrim(p_destination_table->>'zone')) > 120 then
+    raise exception 'La estructura completa de las mesas no es válida.' using errcode = '22023';
   end if;
 
-  v_fingerprint := encode(digest(convert_to(jsonb_build_object(
-    'orderNumber', btrim(p_order_number),
-    'branchCode', btrim(p_branch_code),
-    'sourceTable', p_source_table,
-    'destinationTable', p_destination_table
-  )::text, 'UTF8'), 'sha256'), 'hex');
+  v_requested_source_table_id := (p_source_table->>'id')::uuid;
+  v_requested_destination_table_id := (p_destination_table->>'id')::uuid;
+  if v_requested_source_table_id = v_requested_destination_table_id
+     or (p_source_table->>'number')::integer = (p_destination_table->>'number')::integer then
+    raise exception 'El ID y número de origen deben ser distintos del ID y número destino.' using errcode = '22023';
+  end if;
+
+  -- Must match src/services/tableAccountTransferFingerprint.ts exactly.
+  select string_agg(
+           octet_length(convert_to(part, 'UTF8'))::text || ':' || part,
+           '|' order by ord
+         )
+    into v_fingerprint_input
+    from unnest(array[
+      lower(p_tenant_id::text),
+      btrim(p_operation_id),
+      btrim(p_order_number),
+      btrim(p_branch_code),
+      lower(v_requested_source_table_id::text),
+      (p_source_table->>'number')::integer::text,
+      btrim(p_source_table->>'name'),
+      btrim(p_source_table->>'zone'),
+      (p_source_table->>'seats')::integer::text,
+      p_source_table->>'shape',
+      to_char(round((p_source_table->>'x')::numeric, 6), 'FM999999999999990.000000'),
+      to_char(round((p_source_table->>'y')::numeric, 6), 'FM999999999999990.000000'),
+      to_char(round((p_source_table->>'rotation')::numeric, 6), 'FM999999999999990.000000'),
+      lower(v_requested_destination_table_id::text),
+      (p_destination_table->>'number')::integer::text,
+      btrim(p_destination_table->>'name'),
+      btrim(p_destination_table->>'zone'),
+      (p_destination_table->>'seats')::integer::text,
+      p_destination_table->>'shape',
+      to_char(round((p_destination_table->>'x')::numeric, 6), 'FM999999999999990.000000'),
+      to_char(round((p_destination_table->>'y')::numeric, 6), 'FM999999999999990.000000'),
+      to_char(round((p_destination_table->>'rotation')::numeric, 6), 'FM999999999999990.000000')
+    ]) with ordinality as parts(part, ord);
+  v_expected_fingerprint := encode(digest(convert_to(v_fingerprint_input, 'UTF8'), 'sha256'), 'hex');
+  if v_expected_fingerprint is distinct from p_fingerprint then
+    raise exception 'El fingerprint completo no coincide con la solicitud del traslado.' using errcode = '22023';
+  end if;
 
   -- Serialize exact retries; the audit row is written in this same transaction.
   perform pg_advisory_xact_lock(hashtextextended(
@@ -104,7 +192,7 @@ begin
    for update;
   if found then
     if v_existing_action <> 'TABLE_ACCOUNT_TRANSFER'
-       or v_existing_metadata->>'payloadFingerprint' is distinct from v_fingerprint then
+       or v_existing_metadata->>'payloadFingerprint' is distinct from v_expected_fingerprint then
       raise exception 'El identificador de operación ya se usó con otra solicitud.' using errcode = '22023';
     end if;
     return v_existing_metadata || jsonb_build_object('alreadyApplied', true);
@@ -121,7 +209,7 @@ begin
   end if;
 
   select id, branch_id, table_id, status
-    into v_order_id, v_order_branch_id, v_source_table_id, v_order_status
+    into v_order_id, v_order_branch_id, v_order_table_id, v_order_status
     from public.pos_orders
    where tenant_id = p_tenant_id
      and order_number = btrim(p_order_number)
@@ -133,24 +221,80 @@ begin
   if v_order_branch_id <> v_branch_id then
     raise exception 'No se puede trasladar una cuenta entre sucursales.' using errcode = '22023';
   end if;
+  if v_order_table_id is null then
+    raise exception 'La cuenta no tiene una mesa origen registrada en la nube.' using errcode = '22023';
+  end if;
   if v_order_status not in ('OPEN', 'SENT', 'IN_PREPARATION', 'READY', 'SERVED') then
     raise exception 'La cuenta ya está cerrada o cancelada; no se puede trasladar.' using errcode = '22023';
   end if;
 
-  select id, table_number, name, zone, status
-    into v_source_table_id, v_source_table_number, v_source_name, v_source_zone, v_source_status
+  -- Lock both table identities in deterministic table-number order before reading them.
+  v_first_lock_number := least((p_source_table->>'number')::integer, (p_destination_table->>'number')::integer);
+  v_second_lock_number := greatest((p_source_table->>'number')::integer, (p_destination_table->>'number')::integer);
+  perform pg_advisory_xact_lock(hashtextextended(
+    p_tenant_id::text || ':' || v_branch_id::text || ':table:' || v_first_lock_number::text, 0
+  ));
+  perform pg_advisory_xact_lock(hashtextextended(
+    p_tenant_id::text || ':' || v_branch_id::text || ':table:' || v_second_lock_number::text, 0
+  ));
+
+  select id, table_number, name, zone, seats, status, position
+    into v_source_table_id, v_source_table_number, v_source_name, v_source_zone, v_source_seats, v_source_status, v_source_position
     from public.pos_tables
-   where id = v_source_table_id
+   where id = v_requested_source_table_id
+     and table_number = (p_source_table->>'number')::integer
      and tenant_id = p_tenant_id
      and branch_id = v_branch_id
    for update;
-  if v_source_table_id is null or v_source_status not in ('OCCUPIED', 'PRE_CHECK') then
+  if v_source_table_id is null then
+    raise exception 'El ID y número de mesa origen no coinciden con una fila del mismo tenant y sucursal en la nube.' using errcode = '22023';
+  end if;
+  if v_order_table_id is distinct from v_requested_source_table_id then
+    raise exception 'El ID de mesa origen no corresponde a la mesa vinculada a la cuenta en la nube.' using errcode = '40001';
+  end if;
+  if v_source_status not in ('OCCUPIED', 'PRE_CHECK') then
     raise exception 'La mesa origen ya no tiene una cuenta abierta.' using errcode = '22023';
   end if;
   if v_source_table_number is distinct from (p_source_table->>'number')::integer
-     or v_source_name is distinct from nullif(btrim(p_source_table->>'name'), '')
-     or v_source_zone is distinct from nullif(btrim(p_source_table->>'zone'), '') then
-    raise exception 'La mesa origen cambió; actualiza el mapa antes de trasladar.' using errcode = '40001';
+     or v_source_name is distinct from btrim(p_source_table->>'name')
+     or v_source_zone is distinct from btrim(p_source_table->>'zone')
+     or v_source_seats is distinct from (p_source_table->>'seats')::integer
+     or coalesce(case when v_source_position->>'shape' in ('square', 'round', 'bar') then v_source_position->>'shape' else 'square' end, 'square') is distinct from p_source_table->>'shape'
+     or round(coalesce(nullif(v_source_position->>'x', '')::numeric, 0), 6) is distinct from round((p_source_table->>'x')::numeric, 6)
+     or round(coalesce(nullif(v_source_position->>'y', '')::numeric, 0), 6) is distinct from round((p_source_table->>'y')::numeric, 6)
+     or round(coalesce(nullif(v_source_position->>'rotation', '')::numeric, 0), 6) is distinct from round((p_source_table->>'rotation')::numeric, 6) then
+    raise exception 'La identidad de la mesa origen cambió; actualiza el mapa antes de trasladar.' using errcode = '40001';
+  end if;
+
+  select count(*) into v_target_count
+    from public.pos_tables
+   where tenant_id = p_tenant_id
+     and branch_id = v_branch_id
+     and table_number = (p_destination_table->>'number')::integer;
+  if v_target_count <> 1 then
+    raise exception 'La mesa destino no tiene una identidad única por número dentro de esta sucursal.' using errcode = '22023';
+  end if;
+
+  select id, table_number, name, zone, seats, status, position
+    into v_destination_table_id, v_destination_table_number, v_destination_name, v_destination_zone, v_destination_seats, v_destination_status, v_destination_position
+    from public.pos_tables
+   where id = v_requested_destination_table_id
+     and table_number = (p_destination_table->>'number')::integer
+     and tenant_id = p_tenant_id
+     and branch_id = v_branch_id
+   for update;
+  if v_destination_table_id is null then
+    raise exception 'El ID y número de mesa destino no coinciden con una fila del mismo tenant y sucursal en la nube.' using errcode = '22023';
+  end if;
+  if v_destination_table_number is distinct from (p_destination_table->>'number')::integer
+     or v_destination_name is distinct from btrim(p_destination_table->>'name')
+     or v_destination_zone is distinct from btrim(p_destination_table->>'zone')
+     or v_destination_seats is distinct from (p_destination_table->>'seats')::integer
+     or coalesce(case when v_destination_position->>'shape' in ('square', 'round', 'bar') then v_destination_position->>'shape' else 'square' end, 'square') is distinct from p_destination_table->>'shape'
+     or round(coalesce(nullif(v_destination_position->>'x', '')::numeric, 0), 6) is distinct from round((p_destination_table->>'x')::numeric, 6)
+     or round(coalesce(nullif(v_destination_position->>'y', '')::numeric, 0), 6) is distinct from round((p_destination_table->>'y')::numeric, 6)
+     or round(coalesce(nullif(v_destination_position->>'rotation', '')::numeric, 0), 6) is distinct from round((p_destination_table->>'rotation')::numeric, 6) then
+    raise exception 'La identidad de la mesa destino cambió; actualiza el mapa antes de trasladar.' using errcode = '40001';
   end if;
 
   if not exists (
@@ -193,50 +337,10 @@ begin
   if v_open_order_count <> 1 then
     raise exception 'La mesa origen tiene más de una cuenta activa o cambió durante el traslado.' using errcode = '40001';
   end if;
-
-  -- Lock destination identity even if the free table has never been operationally synced.
-  perform pg_advisory_xact_lock(hashtextextended(
-    p_tenant_id::text || ':' || v_branch_id::text || ':table:' || v_destination_table_number::text, 0
-  ));
-  select count(*) into v_target_count
-    from public.pos_tables
-   where tenant_id = p_tenant_id
-     and branch_id = v_branch_id
-     and table_number = v_destination_table_number;
-  if v_target_count > 1 then
-    raise exception 'La mesa destino no se puede identificar de forma única en esta sucursal.' using errcode = '22023';
-  elsif v_target_count = 1 then
-    select id, name, zone, status
-      into v_destination_table_id, v_destination_name, v_destination_zone, v_destination_status
-      from public.pos_tables
-     where tenant_id = p_tenant_id
-       and branch_id = v_branch_id
-       and table_number = v_destination_table_number
-     for update;
-    if v_destination_name is distinct from nullif(btrim(p_destination_table->>'name'), '')
-       or v_destination_zone is distinct from nullif(btrim(p_destination_table->>'zone'), '') then
-      raise exception 'La mesa destino cambió; actualiza el mapa antes de trasladar.' using errcode = '40001';
-    end if;
-  else
-    v_position := jsonb_build_object(
-      'x', greatest(0, least(100, coalesce((p_destination_table->>'x')::numeric, 0))),
-      'y', greatest(0, least(100, coalesce((p_destination_table->>'y')::numeric, 0))),
-      'rotation', coalesce((p_destination_table->>'rotation')::numeric, 0),
-      'shape', case when p_destination_table->>'shape' in ('round', 'bar') then p_destination_table->>'shape' else 'square' end
-    );
-    insert into public.pos_tables (
-      tenant_id, branch_id, name, table_number, zone, seats, status, position
-    ) values (
-      p_tenant_id, v_branch_id, p_destination_table->>'name', v_destination_table_number,
-      p_destination_table->>'zone', v_destination_seats, 'AVAILABLE', v_position
-    ) returning id, status into v_destination_table_id, v_destination_status;
-  end if;
-  if v_destination_table_id = v_source_table_id then
-    raise exception 'El destino debe ser una mesa distinta.' using errcode = '22023';
-  end if;
   if v_destination_status <> 'AVAILABLE' then
     raise exception 'La mesa destino ya no está disponible.' using errcode = '40001';
   end if;
+
   perform 1
     from public.pos_orders
    where tenant_id = p_tenant_id
@@ -275,8 +379,8 @@ begin
 
   v_result := jsonb_build_object(
     'orderNumber', btrim(p_order_number),
-    'sourceClientTableId', p_source_table->>'id',
-    'destinationClientTableId', p_destination_table->>'id',
+    'sourceClientTableId', v_source_table_id::text,
+    'destinationClientTableId', v_destination_table_id::text,
     'sourceTableNumber', v_source_table_number,
     'destinationTableNumber', v_destination_table_number,
     'sourceZone', v_source_zone,
@@ -284,7 +388,36 @@ begin
     'sourceStatus', 'AVAILABLE',
     'destinationStatus', v_source_status,
     'branchId', v_branch_id,
-    'payloadFingerprint', v_fingerprint,
+    'payloadFingerprint', v_expected_fingerprint,
+    'authoritativeState', jsonb_build_object(
+      'branchId', v_branch_id,
+      'tables', jsonb_build_array(
+        jsonb_build_object(
+          'id', v_source_table_id,
+          'number', v_source_table_number,
+          'name', v_source_name,
+          'zone', v_source_zone,
+          'seats', v_source_seats,
+          'position', v_source_position,
+          'status', 'AVAILABLE'
+        ),
+        jsonb_build_object(
+          'id', v_destination_table_id,
+          'number', v_destination_table_number,
+          'name', v_destination_name,
+          'zone', v_destination_zone,
+          'seats', v_destination_seats,
+          'position', v_destination_position,
+          'status', v_source_status
+        )
+      ),
+      'order', jsonb_build_object(
+        'id', v_order_id,
+        'orderNumber', btrim(p_order_number),
+        'tableId', v_destination_table_id,
+        'status', v_order_status
+      )
+    ),
     'alreadyApplied', false
   );
   insert into public.pos_audit_events (
@@ -299,10 +432,12 @@ begin
 end;
 $$;
 
-revoke all on function public.transfer_pos_table_account(uuid, text, uuid, uuid, text, text, jsonb, jsonb)
+revoke all on function public.transfer_pos_table_account(uuid, text, uuid, uuid, text, text, jsonb, jsonb, text)
   from public, anon, authenticated;
-grant execute on function public.transfer_pos_table_account(uuid, text, uuid, uuid, text, text, jsonb, jsonb)
+grant execute on function public.transfer_pos_table_account(uuid, text, uuid, uuid, text, text, jsonb, jsonb, text)
   to service_role;
 
-comment on function public.transfer_pos_table_account(uuid, text, uuid, uuid, text, text, jsonb, jsonb)
-  is 'Moves an open POS table account atomically to an available table within its branch.';
+comment on function public.transfer_pos_table_account(uuid, text, uuid, uuid, text, text, jsonb, jsonb, text)
+  is 'Moves an open POS table account atomically after validating a full request fingerprint and exact tenant/branch table identities.';
+
+commit;

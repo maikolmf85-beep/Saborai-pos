@@ -8,8 +8,13 @@ import { handleEmployeeCreditRequest } from '../_utils/employeeCreditEndpoint.js
 import { handleOrderPrintProgressRequest } from '../_utils/orderPrintProgressEndpoint.js';
 import { normalizeOrderPaymentRequest } from '../_utils/orderPayment.js';
 import { effectiveTaxRate, parseTaxRate, parseTaxRegime, resolveTrustedMenuLine } from '../_utils/fiscalConfig.js';
+import {
+  validateTableAccountTransferPayload,
+  verifyAuthoritativeTableAccountTransferFingerprint
+} from '../_utils/tableAccountTransfer.js';
+import { readPagedRows } from '../_utils/paginatedRows.js';
 
-const SUPPORTED_ACTIONS = new Set(['UPDATE_TABLE', 'TRANSFER_TABLE_ACCOUNT', 'PAYMENT', 'DEDUCT_INVENTORY', 'EMIT_INVOICE']);
+const SUPPORTED_ACTIONS = new Set(['UPDATE_TABLE', 'TRANSFER_TABLE_ACCOUNT', 'RECONCILE_TABLE_STATE', 'PAYMENT', 'DEDUCT_INVENTORY', 'EMIT_INVOICE']);
 
 function isUuid(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
@@ -45,8 +50,8 @@ function safeNumber(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
-async function findBranch(tenantId: string, branchId?: string | null) {
-  let query = supabaseAdmin
+async function findBranch(tenantId: string, branchId?: string | null, db: any = supabaseAdmin) {
+  let query = db
     .from('pos_branches')
     .select('id')
     .eq('tenant_id', tenantId)
@@ -277,49 +282,21 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
   return { tableId: tableResult.data.id, orderId };
 }
 
-function readTransferTableSnapshot(value: any, label: string) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Los datos de ${label} no son válidos.`);
-  const id = typeof value.id === 'string' ? value.id.trim() : '';
-  const name = typeof value.name === 'string' ? value.name.trim() : '';
-  const zone = typeof value.zone === 'string' ? value.zone.trim() : '';
-  const number = Number(value.number);
-  const seats = Number(value.seats);
-  const shape = value.shape === 'round' || value.shape === 'bar' ? value.shape : value.shape === 'square' ? 'square' : null;
-  const x = Number(value.x);
-  const y = Number(value.y);
-  const rotation = Number(value.rotation ?? 0);
-  if (!id || id.length > 160 || !name || name.length > 120 || !zone || zone.length > 120
-    || !Number.isInteger(number) || number < 1 || number > 999999
-    || !Number.isInteger(seats) || seats < 1 || seats > 50 || !shape
-    || !Number.isFinite(x) || x < 0 || x > 100 || !Number.isFinite(y) || y < 0 || y > 100
-    || !Number.isFinite(rotation) || Math.abs(rotation) > 3600) {
-    throw new Error(`Los datos de ${label} no son válidos.`);
-  }
-  return { id, number, name, zone, seats, shape, x, y, rotation };
-}
-
 async function syncTableAccountTransfer(tenantId: string, userId: string, employeeId: string | undefined, operationId: string, payload: any) {
   if (!isUuid(tenantId)) throw new Error('El tenant no tiene un identificador válido para trasladar la cuenta.');
-  const orderNumber = typeof payload?.orderNumber === 'string' ? payload.orderNumber.trim() : '';
-  const branchCode = typeof payload?.branchCode === 'string' ? payload.branchCode.trim() : '';
-  if (!orderNumber || orderNumber.length > 80 || !/^\d{3}$/.test(branchCode)) {
-    throw new Error('La cuenta o sucursal del traslado no son válidas.');
-  }
-  const sourceTable = readTransferTableSnapshot(payload?.sourceTable, 'mesa origen');
-  const destinationTable = readTransferTableSnapshot(payload?.destinationTable, 'mesa destino');
-  if (sourceTable.id === destinationTable.id || sourceTable.number === destinationTable.number) {
-    throw new Error('La mesa destino debe ser distinta de la mesa origen.');
-  }
+  const transfer = await validateTableAccountTransferPayload(tenantId, operationId, payload);
+  await verifyAuthoritativeTableAccountTransferFingerprint(tenantId, operationId, transfer, supabaseAdmin);
 
   const { data, error } = await supabaseAdmin.rpc('transfer_pos_table_account', {
     p_tenant_id: tenantId,
     p_operation_id: operationId,
     p_actor_user_id: userId,
     p_actor_employee_id: employeeId || null,
-    p_order_number: orderNumber,
-    p_branch_code: branchCode,
-    p_source_table: sourceTable,
-    p_destination_table: destinationTable
+    p_order_number: transfer.orderNumber,
+    p_branch_code: transfer.branchCode,
+    p_source_table: transfer.sourceTable,
+    p_destination_table: transfer.destinationTable,
+    p_fingerprint: transfer.fingerprint
   });
   if (error) {
     if (error.code === 'PGRST202' || error.code === '42883') {
@@ -328,12 +305,155 @@ async function syncTableAccountTransfer(tenantId: string, userId: string, employ
     throw new Error(error.message || 'El servidor no confirmó el traslado atómico de la cuenta.');
   }
   if (!data || typeof data !== 'object' || Array.isArray(data)
-    || data.orderNumber !== orderNumber
-    || data.sourceClientTableId !== sourceTable.id
-    || data.destinationClientTableId !== destinationTable.id) {
+    || data.orderNumber !== transfer.orderNumber
+    || data.sourceClientTableId !== transfer.sourceTable.id
+    || data.destinationClientTableId !== transfer.destinationTable.id
+    || data.payloadFingerprint !== transfer.fingerprint
+    || data.authoritativeState?.branchId !== data.branchId
+    || !Array.isArray(data.authoritativeState?.tables)
+    || data.authoritativeState.tables.length !== 2
+    || data.authoritativeState.order?.orderNumber !== transfer.orderNumber
+    || data.authoritativeState.order?.tableId !== transfer.destinationTable.id) {
     throw new Error('El servidor no devolvió una confirmación válida del traslado.');
   }
   return data;
+}
+
+const MAX_AUTHORITATIVE_TABLES = 20_000;
+const MAX_AUTHORITATIVE_ORDERS = 50_000;
+const MAX_AUTHORITATIVE_ORDER_ITEMS = 100_000;
+const AUTHORITATIVE_ORDER_ID_BATCH_SIZE = 100;
+const MAX_RECONCILIATION_RESPONSE_BYTES = 3_500_000;
+
+export async function readAuthoritativeTableState(tenantId: string, requestedBranchId: unknown, db: any = supabaseAdmin) {
+  if (!isUuid(requestedBranchId)) throw new Error('Se requiere el UUID de la sucursal activa para reconciliar el salón.');
+  const branch = await findBranch(tenantId, requestedBranchId, db);
+  if (!branch || branch.id !== requestedBranchId) {
+    throw new Error('La sucursal solicitada no está activa o no pertenece al restaurante autenticado.');
+  }
+
+  const activeStatuses = ['OPEN', 'SENT', 'IN_PREPARATION', 'READY', 'SERVED'];
+  const [tableRows, orderRows] = await Promise.all([
+    readPagedRows<any>('mesas de la sucursal', MAX_AUTHORITATIVE_TABLES, (cursor, limit) => {
+      let query = db.from('pos_tables')
+        .select('id, branch_id, name, table_number, zone, seats, status, position')
+        .eq('tenant_id', tenantId)
+        .eq('branch_id', branch.id)
+        .not('table_number', 'is', null)
+        .order('id', { ascending: true })
+        .limit(limit);
+      if (cursor) query = query.gt('id', cursor);
+      return query;
+    }),
+    readPagedRows<any>('órdenes activas de la sucursal', MAX_AUTHORITATIVE_ORDERS, (cursor, limit) => {
+      let query = db.from('pos_orders')
+        .select('id, branch_id, table_id, order_number, status, server_name, opened_at')
+        .eq('tenant_id', tenantId)
+        .eq('branch_id', branch.id)
+        .in('status', activeStatuses)
+        .not('table_id', 'is', null)
+        .order('id', { ascending: true })
+        .limit(limit);
+      if (cursor) query = query.gt('id', cursor);
+      return query;
+    })
+  ]);
+  if (tableRows.some((row: any) => row.branch_id !== branch.id)
+    || orderRows.some((row: any) => row.branch_id !== branch.id)) {
+    throw new Error('La lectura devolvió filas fuera de la sucursal activa; se rechazó el snapshot.');
+  }
+  const tables = tableRows.filter((row: any) => Number.isInteger(row.table_number) && row.table_number > 0);
+  const tableIds = new Set(tables.map((table: any) => table.id));
+  const orders = orderRows.filter((order: any) => order.table_id && tableIds.has(order.table_id));
+  const orderIds = orders.map((order: any) => order.id);
+  let itemRows: any[] = [];
+  for (let index = 0; index < orderIds.length; index += AUTHORITATIVE_ORDER_ID_BATCH_SIZE) {
+    const batchIds = orderIds.slice(index, index + AUTHORITATIVE_ORDER_ID_BATCH_SIZE);
+    const batchIdSet = new Set(batchIds);
+    const remainingItemCapacity = MAX_AUTHORITATIVE_ORDER_ITEMS - itemRows.length;
+    const batchRows = await readPagedRows<any>(
+      'partidas de órdenes activas',
+      remainingItemCapacity,
+      (cursor, limit) => {
+        let query = db.from('pos_order_items')
+          .select('id, order_id, menu_item_id, name_snapshot, quantity, unit_price, tax_rate, modifiers, notes, station, kds_status, created_at')
+          .eq('tenant_id', tenantId)
+          .in('order_id', batchIds)
+          .order('id', { ascending: true })
+          .limit(limit);
+        if (cursor) query = query.gt('id', cursor);
+        return query;
+      }
+    );
+    if (batchRows.some((row: any) => !batchIdSet.has(row.order_id))) {
+      throw new Error('La lectura de partidas incluyó órdenes fuera de la sucursal activa; se rechazó el snapshot.');
+    }
+    itemRows.push(...batchRows);
+  }
+  itemRows.sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || ''))
+    || String(a.id).localeCompare(String(b.id)));
+  const itemsByOrder = new Map<string, any[]>();
+  itemRows.forEach(row => {
+    const existing = itemsByOrder.get(row.order_id) || [];
+    existing.push(row);
+    itemsByOrder.set(row.order_id, existing);
+  });
+  const ordersByTable = new Map<string, any[]>();
+  orders.forEach((order: any) => {
+    const existing = ordersByTable.get(order.table_id) || [];
+    existing.push(order);
+    ordersByTable.set(order.table_id, existing);
+  });
+
+  return {
+    branchId: branch.id,
+    tables: tables.map((row: any) => {
+      const tableOrders = ordersByTable.get(row.id) || [];
+      if (tableOrders.length > 1) throw new Error('El estado cloud contiene más de una orden activa en una mesa.');
+      const position = row.position && typeof row.position === 'object' ? row.position : {};
+      const order = tableOrders[0];
+      const items = order ? (itemsByOrder.get(order.id) || []).map((item: any) => ({
+        id: String(item.menu_item_id || item.id),
+        name: String(item.name_snapshot || 'Producto'),
+        price: Number(item.unit_price) || 0,
+        quantity: Number(item.quantity) || 1,
+        cabysCode: '',
+        taxRate: Number(item.tax_rate) || 0,
+        category: item.station === 'Bar' || item.station === 'Postres' ? item.station : 'Cocina',
+        notes: typeof item.notes === 'string' ? item.notes : undefined,
+        selectedModifiers: Array.isArray(item.modifiers) ? item.modifiers : [],
+        kdsStatus: item.kds_status === 'IN_PREPARATION' || item.kds_status === 'READY' || item.kds_status === 'SERVED'
+          ? item.kds_status : 'PENDING'
+      })) : [];
+      return {
+        id: row.id,
+        branchId: row.branch_id,
+        number: row.table_number,
+        name: row.name,
+        zone: row.zone,
+        seats: row.seats,
+        status: row.status,
+        ...(order ? {
+          activeOrder: {
+            id: order.id,
+            orderNumber: order.order_number,
+            tableId: order.table_id,
+            status: order.status,
+            server: order.server_name || '',
+            openedAt: order.opened_at,
+            items
+          }
+        } : {}),
+        // Keep layout fields available for callers that need to seed a missing local row.
+        position: {
+          x: Number(position.x) || 0,
+          y: Number(position.y) || 0,
+          rotation: Number(position.rotation) || 0,
+          shape: position.shape === 'round' || position.shape === 'bar' ? position.shape : 'square'
+        }
+      };
+    })
+  };
 }
 
 async function syncEmployeeCredit(tenantId: string, userId: string, operationId: string, orderId: string, orderNumber: string, payload: any, amount: number) {
@@ -556,21 +676,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     .eq('request_id', operationId)
     .limit(1)
     .maybeSingle();
-  if (existingAudit.data && action !== 'PAYMENT' && action !== 'TRANSFER_TABLE_ACCOUNT') {
+  if (existingAudit.data && action !== 'PAYMENT' && action !== 'TRANSFER_TABLE_ACCOUNT' && action !== 'RECONCILE_TABLE_STATE') {
     return res.status(200).json({ success: true, alreadyApplied: true, result: existingAudit.data.metadata });
   }
 
   try {
     const result = action === 'TRANSFER_TABLE_ACCOUNT'
       ? await syncTableAccountTransfer(tenantId, auth.userId, auth.employeeId, operationId, body.payload)
+      : action === 'RECONCILE_TABLE_STATE'
+        ? await readAuthoritativeTableState(tenantId, (body.payload as any)?.branchId)
       : action === 'PAYMENT'
       ? await syncPayment(tenantId, auth.userId, auth.employeeId, operationId, body.payload)
       : action === 'DEDUCT_INVENTORY'
         ? await syncInventory(tenantId, auth.userId, auth.employeeId, operationId, body.payload)
         : action === 'EMIT_INVOICE'
           ? await syncInvoice(tenantId, auth.userId, auth.employeeId, operationId, body.payload)
-          : await syncTable(tenantId, auth.userId, auth.employeeId, operationId, body.payload);
-    return res.status(200).json({ success: true, alreadyApplied: false, result });
+      : await syncTable(tenantId, auth.userId, auth.employeeId, operationId, body.payload);
+    const responseBody = { success: true, alreadyApplied: false, result };
+    if (action === 'RECONCILE_TABLE_STATE'
+      && new TextEncoder().encode(JSON.stringify(responseBody)).byteLength > MAX_RECONCILIATION_RESPONSE_BYTES) {
+      throw new Error('El snapshot completo del salón excede el tamaño seguro de respuesta; se rechazó sin aplicar un estado parcial.');
+    }
+    return res.status(200).json(responseBody);
   } catch (error: any) {
     console.error('[Offline Sync] Error:', error);
     return res.status(409).json({ error: error?.message || 'No se pudo aplicar la operación offline.' });

@@ -53,7 +53,7 @@ import { saveTenantFiscalSettings, syncTenantMenuCatalog } from './services/tena
 import { readTableSnapshot } from './services/tableSync';
 import { getDefaultTableServerName, isTableServiceServerName } from './services/tableWaiterAssignment';
 import { createKdsDispatchId } from './services/kdsDispatchId';
-import { clearTableTransferOperationId, executeTableAccountTransfer, getTransferableZonesForBranch } from './services/tableAccountTransfer';
+import { clearTableTransferOperationId, executeTableAccountTransfer, getTransferableZonesForBranch, reconcileTableAccountTransfers } from './services/tableAccountTransfer';
 import { supabaseClient } from './lib/supabaseClient';
 import { WifiOff, Lock, Eye, ChefHat } from 'lucide-react';
 
@@ -371,6 +371,10 @@ export function App() {
 
   // KDS Orders State
   const [kdsOrders, setKdsOrders] = useState<KDSOrder[]>([]);
+  const kdsOrdersRef = useRef<KDSOrder[]>(kdsOrders);
+  useEffect(() => {
+    kdsOrdersRef.current = kdsOrders;
+  }, [kdsOrders]);
   const prevKdsOrdersRef = useRef<Record<string, string>>({});
 
   const handleUpdateKdsOrder = (orderId: string, status: KDSOrder['status'], skipBroadcast = false) => {
@@ -586,6 +590,11 @@ export function App() {
     } catch {}
     return normalizeTablePositions(initialTables);
   });
+  const [reconciledTableTenantId, setReconciledTableTenantId] = useState<string | null>(
+    () => isCloudTenantUuid(tenant.id) ? null : tenant.id
+  );
+  const [tableReconciliationError, setTableReconciliationError] = useState('');
+  const tableReconcileActionRef = useRef<(() => void) | null>(null);
   const tablesRef = useRef<Table[]>(tables);
   useEffect(() => {
     tablesRef.current = tables;
@@ -666,7 +675,7 @@ export function App() {
     } catch {}
   };
 
-  const [, setShiftsVersion] = useState(0);
+  const [shiftsVersion, setShiftsVersion] = useState(0);
 
   useEffect(() => cashShiftService.subscribe(() => setShiftsVersion(version => version + 1)), []);
 
@@ -1350,6 +1359,88 @@ export function App() {
     };
   }, [localDbReady, tenant.id]);
 
+  // Cloud operational state wins over a stale table snapshot after startup or reconnection.
+  // The POS floor stays gated until this authenticated read and durable local save complete.
+  useEffect(() => {
+    const tenantId = tenant.id;
+    let cancelled = false;
+    let inFlight = false;
+    let retryTimer: number | null = null;
+    let retryAttempt = 0;
+
+    if (!isCloudTenantUuid(tenantId)) {
+      setReconciledTableTenantId(tenantId);
+      setTableReconciliationError('');
+      return () => { cancelled = true; };
+    }
+    if (isLoadingAuth || !currentUser || !localDbReady || hydratedSnapshotTenantId !== tenantId) {
+      return () => { cancelled = true; };
+    }
+
+    const scheduleRetry = () => {
+      if (cancelled || retryTimer !== null || !localDB.isOnline()) return;
+      retryAttempt += 1;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        void reconcileNow();
+      }, Math.min(5_000 * retryAttempt, 60_000));
+    };
+
+    const reconcileNow = async () => {
+      if (cancelled || inFlight) return;
+      if (!localDB.isOnline()) {
+        setTableReconciliationError('Conecta este terminal para confirmar el estado actual del salón.');
+        return;
+      }
+      inFlight = true;
+      setReconciledTableTenantId(current => current === tenantId ? null : current);
+      setTableReconciliationError('');
+      try {
+        const activeBranchId = cashShiftService.getCurrentRegister().branchId;
+        if (!activeBranchId) throw new Error('La sucursal cloud de la caja activa aún no está confirmada; espera la sincronización del control de caja.');
+        const result = await reconcileTableAccountTransfers({
+          tenantId,
+          branchId: activeBranchId,
+          tables: tablesRef.current,
+          kdsOrders: kdsOrdersRef.current,
+          fetchAuthoritativeState: (id, branchId) => posCloudService.readAuthoritativeTableState(id, branchId),
+          retryTransfer: (payload, operationId) => posCloudService.transferTableAccount(tenantId, payload, operationId),
+          persist: async (authoritativeTables, authoritativeKdsOrders) => {
+            await localDB.saveItemsAtomically('tables', authoritativeTables);
+            if (cancelled) return;
+            handleUpdateTables(authoritativeTables, true);
+            handleUpdateKdsOrdersRealtime(authoritativeKdsOrders, true);
+          }
+        });
+        if (result.pendingIntentCount > 0) {
+          throw new Error('El servidor todavía no confirma las mesas de una operación pendiente.');
+        }
+        if (!cancelled) {
+          retryAttempt = 0;
+          setTableReconciliationError('');
+          setReconciledTableTenantId(tenantId);
+        }
+      } catch (error) {
+        if (cancelled) return;
+        setTableReconciliationError(error instanceof Error ? error.message : 'No se pudo reconciliar el salón con el servidor.');
+        scheduleRetry();
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    tableReconcileActionRef.current = () => { void reconcileNow(); };
+    const handleOnline = () => { void reconcileNow(); };
+    window.addEventListener('online', handleOnline);
+    void reconcileNow();
+    return () => {
+      cancelled = true;
+      tableReconcileActionRef.current = null;
+      window.removeEventListener('online', handleOnline);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [tenant.id, currentUser?.id, isLoadingAuth, localDbReady, hydratedSnapshotTenantId, shiftsVersion, isOnline]);
+
   // Mantiene un snapshot local coherente para poder arrancar y consultar el POS offline.
   // Las credenciales sensibles se eliminan dentro de localDB antes de persistir.
   useEffect(() => {
@@ -1959,6 +2050,7 @@ export function App() {
 
     const result = await executeTableAccountTransfer({
       tenantId: tenant.id,
+      branchId: currentRegister.branchId || '',
       branchCode: currentRegister.branchCode,
       tables: tablesRef.current,
       kdsOrders,
@@ -1973,20 +2065,25 @@ export function App() {
     // the new floor/KDS state to local UI, storage, and the other terminals.
     handleUpdateTables(result.tables);
     handleUpdateKdsOrdersRealtime(result.kdsOrders);
-    clearTableTransferOperationId(
-      tenant.id,
-      result.destinationTable.activeOrder!.orderNumber,
-      result.sourceTable.id,
-      result.destinationTable.id
-    );
-    if (result.localPersistenceError) {
+    if (!result.reconciliationPending) {
+      clearTableTransferOperationId(
+        tenant.id,
+        result.destinationTable.activeOrder!.orderNumber,
+        result.sourceTable.id,
+        result.destinationTable.id
+      );
+    }
+    if (result.reconciliationPending) {
       addNotification({
         id: `table_transfer_local_save_${result.operationId}`,
         type: 'SYNC_ERROR',
-        title: 'Traslado confirmado; copia local pendiente',
-        message: 'El servidor confirmó el traslado y el mapa se actualizó, pero no se pudo guardar la copia local. Mantén esta pantalla abierta y revisa la conexión del dispositivo.',
+        title: 'Traslado confirmado; reconciliación pendiente',
+        message: result.localPersistenceError
+          ? 'El servidor confirmó el traslado, pero falló el guardado local. El intento quedó registrado para repararse desde el estado cloud al reabrir o reconectar el POS.'
+          : 'El servidor confirmó el traslado, pero no se pudo limpiar el registro durable. El POS volverá a reconciliarlo con el estado cloud.',
         timestamp: new Date()
       });
+      if (localDB.isOnline()) window.setTimeout(() => tableReconcileActionRef.current?.(), 0);
     }
   };
 
@@ -2284,7 +2381,24 @@ export function App() {
 
             {/* Punto de Venta: Mesas o Tomapedidos integrado */}
             {activeTab === 'pos' && (
-              selectedTableForOrder && !cashShiftService.getActiveShift() ? (
+              isCloudTenantUuid(tenant.id) && reconciledTableTenantId !== tenant.id ? (
+                <div className="flex h-full min-h-72 flex-col items-center justify-center gap-4 bg-stone-50 p-8 text-center">
+                  <div className="h-10 w-10 animate-spin rounded-full border-4 border-stone-300 border-t-stone-800" />
+                  <h2 className="text-lg font-black text-stone-900">Confirmando estado del salón</h2>
+                  <p className="max-w-md text-sm text-stone-600">
+                    {tableReconciliationError || 'Se están reconciliando mesas y órdenes con el servidor antes de habilitar la operación.'}
+                  </p>
+                  {tableReconciliationError && (
+                    <button
+                      type="button"
+                      onClick={() => tableReconcileActionRef.current?.()}
+                      className="rounded-xl bg-stone-900 px-4 py-2.5 text-sm font-bold text-white hover:bg-stone-800"
+                    >
+                      Reintentar reconciliación
+                    </button>
+                  )}
+                </div>
+              ) : selectedTableForOrder && !cashShiftService.getActiveShift() ? (
                 <div className="flex flex-col items-center justify-center h-full p-8 text-center bg-stone-50 animate-in fade-in duration-300">
                   <div className="w-24 h-24 bg-stone-200/50 rounded-full flex items-center justify-center mb-6">
                     <Lock className="w-12 h-12 text-stone-400" />

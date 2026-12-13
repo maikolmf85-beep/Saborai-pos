@@ -249,6 +249,7 @@ class CashControlCloudService {
       name: register.name,
       terminalCode: register.terminal_code,
       branchCode: branchCodes.get(register.branch_id) || '001',
+      branchId: register.branch_id,
       isDefault: register.is_default,
       allowsBilling: register.allows_billing,
       allowsOrdering: register.allows_ordering,

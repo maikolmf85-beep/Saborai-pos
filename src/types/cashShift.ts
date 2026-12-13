@@ -52,6 +52,7 @@ export interface CashRegister {
   name: string; // ej. 'Caja 1 - Barra Principal'
   terminalCode: string; // '00001' (5 dígitos oficial DGT Hacienda)
   branchCode: string; // '001' (3 dígitos sucursal)
+  branchId?: string; // UUID de pos_branches confirmado por la instantánea cloud
   isDefault?: boolean;
   allowsBilling: boolean;
   allowsOrdering: boolean;

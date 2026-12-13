@@ -29,14 +29,15 @@ const account = {
   ]
 };
 const source = {
-  id: 'local-table-1', number: 1, name: 'Mesa 1', seats: 4, shape: 'square',
+  id: '00000000-0000-4000-8000-000000000001', number: 1, name: 'Mesa 1', seats: 4, shape: 'square',
   status: 'OCCUPIED', zone: 'Salón', x: 10, y: 20, rotation: 0, activeOrder: account
 };
 const destination = {
-  id: 'local-table-3', number: 3, name: 'Mesa 3', seats: 4, shape: 'round',
+  id: '00000000-0000-4000-8000-000000000003', number: 3, name: 'Mesa 3', seats: 4, shape: 'round',
   status: 'AVAILABLE', zone: 'Salón', x: 60, y: 20, rotation: 0
 };
 const allowedZones = ['Salón'];
+const branchId = '00000000-0000-4000-8000-000000000099';
 const kdsOrders = [
   { id: 'kds-kitchen-1', tableNumber: 1, tableName: 'Mesa 1', server: 'Luis', timestamp: new Date('2026-12-12T10:00:00Z'), status: 'IN_PREPARATION', station: 'Cocina', items: [{ id: 'item-1', name: 'Casado', quantity: 2, completed: false }] },
   { id: 'unrelated-ticket', tableNumber: 5, tableName: 'Mesa 5', server: 'Ana', timestamp: new Date('2026-12-12T10:01:00Z'), status: 'PENDING', station: 'Bar', items: [{ id: 'other-item', name: 'Té', quantity: 1 }] }
@@ -49,6 +50,23 @@ function makeStorage() {
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, String(value)),
     removeItem: key => values.delete(key)
+  };
+}
+
+function serverConfirmation(payload, destinationStatus = 'OCCUPIED') {
+  return {
+    orderNumber: payload.orderNumber,
+    sourceClientTableId: payload.sourceTable.id,
+    destinationClientTableId: payload.destinationTable.id,
+    payloadFingerprint: payload.fingerprint,
+    authoritativeState: {
+      branchId: '00000000-0000-4000-8000-000000000099',
+      tables: [
+        { ...payload.sourceTable, status: 'AVAILABLE' },
+        { ...payload.destinationTable, status: destinationStatus }
+      ],
+      order: { id: 'cloud-order', orderNumber: payload.orderNumber, tableId: payload.destinationTable.id, status: 'OPEN' }
+    }
   };
 }
 
@@ -92,7 +110,7 @@ test('rechaza destino ocupado, reservado, con orden, fuera de zonas autorizadas 
 test('mantiene la misma clave de operación y no cambia mesas locales ante fallo/reintento de red', async () => {
   const storage = makeStorage();
   const args = {
-    tenantId: 'tenant-test', branchCode: '001',
+    tenantId: 'tenant-test', branchId, branchCode: '001',
     tables: clone([source, destination]), kdsOrders: clone(kdsOrders),
     sourceTableId: source.id, destinationTableId: destination.id,
     transferableZones: allowedZones, storage
@@ -105,7 +123,7 @@ test('mantiene la misma clave de operación y no cambia mesas locales ante fallo
     const fingerprint = JSON.stringify(payload);
     if (serverApplied.has(operationId)) {
       assert.equal(serverApplied.get(operationId), fingerprint);
-      return { alreadyApplied: true, orderNumber: payload.orderNumber };
+      return serverConfirmation(payload);
     }
     serverApplied.set(operationId, fingerprint);
     // Simulate commit succeeded but the response was lost.
@@ -123,7 +141,7 @@ test('mantiene la misma clave de operación y no cambia mesas locales ante fallo
     sync: async (payload, operationId) => {
       operationIds.push(operationId);
       assert.equal(serverApplied.get(operationId), JSON.stringify(payload));
-      return { alreadyApplied: true, orderNumber: payload.orderNumber };
+      return serverConfirmation(payload);
     },
     persist
   });
@@ -162,10 +180,10 @@ test('solo habilita salones con turno abierto en caja activa de la sucursal sele
 
 test('devuelve el movimiento confirmado y reporta si falla la copia local', async () => {
   const result = await executeTableAccountTransfer({
-    tenantId: 'tenant-test', branchCode: '001', tables: clone([source, destination]),
+    tenantId: 'tenant-test', branchId, branchCode: '001', tables: clone([source, destination]),
     kdsOrders: clone(kdsOrders), sourceTableId: source.id, destinationTableId: destination.id,
     transferableZones: allowedZones, storage: makeStorage(),
-    sync: async () => ({ alreadyApplied: false }),
+    sync: async payload => serverConfirmation(payload),
     persist: async () => { throw new Error('IndexedDB quota'); }
   });
   assert.equal(result.destinationTable.activeOrder.orderNumber, account.orderNumber);
