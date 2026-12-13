@@ -1,7 +1,8 @@
 import type { ElectronicInvoiceCR, Table } from '../types';
 import { buildOrderPaymentOperationId } from './paymentOrder';
+import type { TableAccountTransferPayload } from './tableAccountTransfer';
 
-export type PosCloudAction = 'UPDATE_TABLE' | 'PAYMENT' | 'DEDUCT_INVENTORY' | 'EMIT_INVOICE';
+export type PosCloudAction = 'UPDATE_TABLE' | 'TRANSFER_TABLE_ACCOUNT' | 'PAYMENT' | 'DEDUCT_INVENTORY' | 'EMIT_INVOICE';
 
 export interface OrderPaymentServerResult {
   orderClosed: boolean;
@@ -108,6 +109,10 @@ class PosCloudService {
       invoiceData: sale.invoice,
       xmlContent: sale.invoice.xmlContent
     }, tenantId, `${operationPrefix}:invoice`);
+  }
+
+  async transferTableAccount(tenantId: string, payload: TableAccountTransferPayload, operationId: string): Promise<unknown> {
+    return this.syncOperation('TRANSFER_TABLE_ACCOUNT', payload as unknown as Record<string, unknown>, tenantId, operationId);
   }
 }
 

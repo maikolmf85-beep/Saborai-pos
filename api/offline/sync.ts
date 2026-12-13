@@ -9,7 +9,7 @@ import { handleOrderPrintProgressRequest } from '../_utils/orderPrintProgressEnd
 import { normalizeOrderPaymentRequest } from '../_utils/orderPayment.js';
 import { effectiveTaxRate, parseTaxRate, parseTaxRegime, resolveTrustedMenuLine } from '../_utils/fiscalConfig.js';
 
-const SUPPORTED_ACTIONS = new Set(['UPDATE_TABLE', 'PAYMENT', 'DEDUCT_INVENTORY', 'EMIT_INVOICE']);
+const SUPPORTED_ACTIONS = new Set(['UPDATE_TABLE', 'TRANSFER_TABLE_ACCOUNT', 'PAYMENT', 'DEDUCT_INVENTORY', 'EMIT_INVOICE']);
 
 function isUuid(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
@@ -277,6 +277,65 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
   return { tableId: tableResult.data.id, orderId };
 }
 
+function readTransferTableSnapshot(value: any, label: string) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Los datos de ${label} no son válidos.`);
+  const id = typeof value.id === 'string' ? value.id.trim() : '';
+  const name = typeof value.name === 'string' ? value.name.trim() : '';
+  const zone = typeof value.zone === 'string' ? value.zone.trim() : '';
+  const number = Number(value.number);
+  const seats = Number(value.seats);
+  const shape = value.shape === 'round' || value.shape === 'bar' ? value.shape : value.shape === 'square' ? 'square' : null;
+  const x = Number(value.x);
+  const y = Number(value.y);
+  const rotation = Number(value.rotation ?? 0);
+  if (!id || id.length > 160 || !name || name.length > 120 || !zone || zone.length > 120
+    || !Number.isInteger(number) || number < 1 || number > 999999
+    || !Number.isInteger(seats) || seats < 1 || seats > 50 || !shape
+    || !Number.isFinite(x) || x < 0 || x > 100 || !Number.isFinite(y) || y < 0 || y > 100
+    || !Number.isFinite(rotation) || Math.abs(rotation) > 3600) {
+    throw new Error(`Los datos de ${label} no son válidos.`);
+  }
+  return { id, number, name, zone, seats, shape, x, y, rotation };
+}
+
+async function syncTableAccountTransfer(tenantId: string, userId: string, employeeId: string | undefined, operationId: string, payload: any) {
+  if (!isUuid(tenantId)) throw new Error('El tenant no tiene un identificador válido para trasladar la cuenta.');
+  const orderNumber = typeof payload?.orderNumber === 'string' ? payload.orderNumber.trim() : '';
+  const branchCode = typeof payload?.branchCode === 'string' ? payload.branchCode.trim() : '';
+  if (!orderNumber || orderNumber.length > 80 || !/^\d{3}$/.test(branchCode)) {
+    throw new Error('La cuenta o sucursal del traslado no son válidas.');
+  }
+  const sourceTable = readTransferTableSnapshot(payload?.sourceTable, 'mesa origen');
+  const destinationTable = readTransferTableSnapshot(payload?.destinationTable, 'mesa destino');
+  if (sourceTable.id === destinationTable.id || sourceTable.number === destinationTable.number) {
+    throw new Error('La mesa destino debe ser distinta de la mesa origen.');
+  }
+
+  const { data, error } = await supabaseAdmin.rpc('transfer_pos_table_account', {
+    p_tenant_id: tenantId,
+    p_operation_id: operationId,
+    p_actor_user_id: userId,
+    p_actor_employee_id: employeeId || null,
+    p_order_number: orderNumber,
+    p_branch_code: branchCode,
+    p_source_table: sourceTable,
+    p_destination_table: destinationTable
+  });
+  if (error) {
+    if (error.code === 'PGRST202' || error.code === '42883') {
+      throw new Error('La transferencia atómica no está habilitada en el servidor; su propuesta SQL requiere aprobación y aplicación por separado.');
+    }
+    throw new Error(error.message || 'El servidor no confirmó el traslado atómico de la cuenta.');
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)
+    || data.orderNumber !== orderNumber
+    || data.sourceClientTableId !== sourceTable.id
+    || data.destinationClientTableId !== destinationTable.id) {
+    throw new Error('El servidor no devolvió una confirmación válida del traslado.');
+  }
+  return data;
+}
+
 async function syncEmployeeCredit(tenantId: string, userId: string, operationId: string, orderId: string, orderNumber: string, payload: any, amount: number) {
   const employeeCredit = payload?.employeeCredit;
   if (!employeeCredit || typeof employeeCredit !== 'object') return;
@@ -497,12 +556,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     .eq('request_id', operationId)
     .limit(1)
     .maybeSingle();
-  if (existingAudit.data && action !== 'PAYMENT') {
+  if (existingAudit.data && action !== 'PAYMENT' && action !== 'TRANSFER_TABLE_ACCOUNT') {
     return res.status(200).json({ success: true, alreadyApplied: true, result: existingAudit.data.metadata });
   }
 
   try {
-    const result = action === 'PAYMENT'
+    const result = action === 'TRANSFER_TABLE_ACCOUNT'
+      ? await syncTableAccountTransfer(tenantId, auth.userId, auth.employeeId, operationId, body.payload)
+      : action === 'PAYMENT'
       ? await syncPayment(tenantId, auth.userId, auth.employeeId, operationId, body.payload)
       : action === 'DEDUCT_INVENTORY'
         ? await syncInventory(tenantId, auth.userId, auth.employeeId, operationId, body.payload)

@@ -495,6 +495,7 @@ export const OrderTaking: React.FC<OrderTakingProps> = ({
 
   const printOrderPayload = (items: TableItem[], orderNumber: string) => ({
     tableId: table.id,
+    printTrackingKey: table?.activeOrder?.printTrackingKey,
     tableName: table.name,
     orderNumber,
     server: assignedServerName,

@@ -53,6 +53,7 @@ import { saveTenantFiscalSettings, syncTenantMenuCatalog } from './services/tena
 import { readTableSnapshot } from './services/tableSync';
 import { getDefaultTableServerName, isTableServiceServerName } from './services/tableWaiterAssignment';
 import { createKdsDispatchId } from './services/kdsDispatchId';
+import { clearTableTransferOperationId, executeTableAccountTransfer, getTransferableZonesForBranch } from './services/tableAccountTransfer';
 import { supabaseClient } from './lib/supabaseClient';
 import { WifiOff, Lock, Eye, ChefHat } from 'lucide-react';
 
@@ -1941,6 +1942,54 @@ export function App() {
     return updatedTable;
   };
 
+  const handleTransferTableAccount = async (sourceTable: Table, destinationTable: Table): Promise<void> => {
+    if (!isCloudTenantUuid(tenant.id)) throw new Error('El traslado atómico requiere una cuenta conectada al servidor.');
+    if (!localDB.isOnline()) throw new Error('Conecta este terminal a Internet para trasladar la cuenta con confirmación del servidor.');
+
+    const currentRegister = cashShiftService.getCurrentRegister();
+    const transferableZones = getTransferableZonesForBranch(
+      cashShiftService.getCashRegisters(),
+      Object.values(cashShiftService.getAllActiveShiftsMap()),
+      currentRegister.branchCode
+    );
+    const latestSource = tablesRef.current.find(table => table.id === sourceTable.id);
+    if (!latestSource?.activeOrder || latestSource.activeOrder.orderNumber !== sourceTable.activeOrder?.orderNumber) {
+      throw new Error('La cuenta cambió en este terminal; actualiza el mapa antes de trasladarla.');
+    }
+
+    const result = await executeTableAccountTransfer({
+      tenantId: tenant.id,
+      branchCode: currentRegister.branchCode,
+      tables: tablesRef.current,
+      kdsOrders,
+      sourceTableId: sourceTable.id,
+      destinationTableId: destinationTable.id,
+      transferableZones,
+      sync: (payload, operationId) => posCloudService.transferTableAccount(tenant.id, payload, operationId),
+      persist: async transfer => localDB.saveItemsAtomically('tables', [transfer.sourceTable, transfer.destinationTable])
+    });
+
+    // The RPC owns the transaction. Only after its confirmation do we publish
+    // the new floor/KDS state to local UI, storage, and the other terminals.
+    handleUpdateTables(result.tables);
+    handleUpdateKdsOrdersRealtime(result.kdsOrders);
+    clearTableTransferOperationId(
+      tenant.id,
+      result.destinationTable.activeOrder!.orderNumber,
+      result.sourceTable.id,
+      result.destinationTable.id
+    );
+    if (result.localPersistenceError) {
+      addNotification({
+        id: `table_transfer_local_save_${result.operationId}`,
+        type: 'SYNC_ERROR',
+        title: 'Traslado confirmado; copia local pendiente',
+        message: 'El servidor confirmó el traslado y el mapa se actualizó, pero no se pudo guardar la copia local. Mantén esta pantalla abierta y revisa la conexión del dispositivo.',
+        timestamp: new Date()
+      });
+    }
+  };
+
   const handleUpdateTenantStatus = (status: SubscriptionStatus, graceEnds?: string) => {
     setTenant(prev => ({
       ...prev,
@@ -2292,6 +2341,14 @@ export function App() {
                   onUpdateTenant={handleUpdateTenant}
                   onUpdateTables={handleUpdateTables}
                   onQuickTakeaway={handleQuickTakeaway}
+                  transferableZones={getTransferableZonesForBranch(
+                    cashShiftService.getCashRegisters(),
+                    Object.values(cashShiftService.getAllActiveShiftsMap()),
+                    cashShiftService.getCurrentRegister().branchCode
+                  )}
+                  onTransferAccount={['ADMIN', 'SALONERO', 'CAJERO', 'SALONERO_CAJA', 'WAITER'].includes(currentUser?.role || '')
+                    ? handleTransferTableAccount
+                    : undefined}
                   activeShiftZone={cashShiftService.getActiveShift()?.linkedZone}
                   activeShiftZones={cashShiftService.getActiveShift()?.linkedZones}
                   hasActiveShift={Boolean(cashShiftService.getActiveShift())}

@@ -101,6 +101,8 @@ export interface TableItem {
 
 export interface ActiveOrder {
   orderNumber: string;
+  /** Stable original table/order key used by the incremental printer checkpoint. */
+  printTrackingKey?: string;
   server: string;
   openedAt: string;
   subAccounts: SubAccount[];

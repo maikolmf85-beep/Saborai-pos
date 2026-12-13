@@ -19,6 +19,7 @@ import {
   Move,
   Lock,
   Unlock,
+  ArrowRightLeft,
   ChevronDown,
   Menu,
   Maximize2,
@@ -41,6 +42,8 @@ interface TableMapProps {
   onUpdateTenant: (tenant: import('../types').TenantInfo) => void;
   onUpdateTables?: (tables: Table[]) => void;
   onQuickTakeaway?: () => void;
+  transferableZones?: string[];
+  onTransferAccount?: (sourceTable: Table, destinationTable: Table) => Promise<void>;
   activeShiftZone?: string;
   activeShiftZones?: string[];
   hasActiveShift?: boolean;
@@ -61,6 +64,8 @@ export const TableMap: React.FC<TableMapProps> = ({
   onUpdateTables,
   activeShiftZone,
   activeShiftZones,
+  transferableZones = [],
+  onTransferAccount,
   hasActiveShift = false,
   onOpenCashShift,
   currentUser,
@@ -99,6 +104,10 @@ export const TableMap: React.FC<TableMapProps> = ({
   const [selectedTable, setSelectedTable] = useState<Table | null>(tables[0] || null);
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
   const [isReservationsOpen, setIsReservationsOpen] = useState<boolean>(false);
+  const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
+  const [transferTargetId, setTransferTargetId] = useState('');
+  const [isTransferring, setIsTransferring] = useState(false);
+  const [transferError, setTransferError] = useState('');
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
     typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches
@@ -233,6 +242,12 @@ export const TableMap: React.FC<TableMapProps> = ({
   const occupiedCount = zoneTables.filter(t => t.status === 'OCCUPIED' || t.status === 'PRE_CHECK').length;
   const availableCount = zoneTables.filter(t => t.status === 'AVAILABLE').length;
   const totalSalesInProgress = tables.reduce((acc, t) => acc + calculateTableTotal(t), 0);
+  const transferTargets = selectedTable && transferableZones.includes(selectedTable.zone)
+    ? tables.filter(table => table.id !== selectedTable.id
+      && table.status === 'AVAILABLE'
+      && !table.activeOrder
+      && transferableZones.includes(table.zone))
+    : [];
 
   // Pointer drag start
   const handlePointerDown = (e: React.PointerEvent, table: Table) => {
@@ -413,6 +428,23 @@ export const TableMap: React.FC<TableMapProps> = ({
         setConfirmConfig(prev => ({ ...prev, isOpen: false }));
       }
     });
+  };
+
+  const handleConfirmTableTransfer = async () => {
+    const source = selectedTable;
+    const destination = tables.find(table => table.id === transferTargetId);
+    if (!source || !destination || !onTransferAccount || isTransferring) return;
+    setIsTransferring(true);
+    setTransferError('');
+    try {
+      await onTransferAccount(source, destination);
+      setSelectedTable(destination);
+      setIsTransferModalOpen(false);
+    } catch (error) {
+      setTransferError(error instanceof Error ? error.message : 'No se confirmó el traslado de la cuenta.');
+    } finally {
+      setIsTransferring(false);
+    }
   };
 
   const handleOpenTableOrder = (table: Table) => {
@@ -1209,6 +1241,21 @@ export const TableMap: React.FC<TableMapProps> = ({
                 </span>
               </button>
 
+              {selectedTable.activeOrder && onTransferAccount && !isEditMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTransferTargetId(transferTargets[0]?.id || '');
+                    setTransferError('');
+                    setIsTransferModalOpen(true);
+                  }}
+                  className="w-full py-2.5 bg-white hover:bg-[#e7eee2] text-stone-800 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 border border-[#a9b994]"
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5 text-[#588157]" />
+                  <span>Trasladar cuenta completa</span>
+                </button>
+              )}
+
               {selectedTable.activeOrder && (
                 <button
                   onClick={() => onSplitBill(selectedTable)}
@@ -1393,6 +1440,49 @@ export const TableMap: React.FC<TableMapProps> = ({
                 className="px-5 py-2.5 rounded-xl bg-stone-100 text-stone-700 font-bold hover:bg-stone-200 cursor-pointer"
               >
                 Cerrar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isTransferModalOpen && selectedTable?.activeOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/60 backdrop-blur-sm p-4">
+          <div role="dialog" aria-modal="true" aria-labelledby="table-transfer-title" className="w-full max-w-md rounded-3xl border border-stone-200 bg-white p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3 border-b border-stone-100 pb-3">
+              <div>
+                <h3 id="table-transfer-title" className="text-base font-black text-stone-900">Trasladar cuenta completa</h3>
+                <p className="mt-1 text-xs text-stone-500">{selectedTable.name} · Orden {selectedTable.activeOrder.orderNumber}</p>
+              </div>
+              <button type="button" disabled={isTransferring} onClick={() => setIsTransferModalOpen(false)} aria-label="Cerrar" className="rounded-lg p-2 text-stone-500 hover:bg-stone-100 disabled:opacity-50">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-xs leading-relaxed text-stone-600">
+              Se conservarán partidas, subcuentas, pagos registrados y seguimiento de comandas. La mesa origen se libera al confirmar el servidor.
+            </p>
+
+            {transferTargets.length > 0 ? (
+              <label className="block space-y-1.5 text-xs font-bold text-stone-700">
+                <span>Mesa destino</span>
+                <select value={transferTargetId} onChange={event => setTransferTargetId(event.target.value)} disabled={isTransferring} className="w-full rounded-xl border border-stone-200 bg-stone-50 px-3 py-3 text-sm text-stone-900 focus:outline-none focus:ring-2 focus:ring-[#588157]/40">
+                  {transferTargets.map(table => <option key={table.id} value={table.id}>{table.name} · {table.zone} · {table.seats} sillas</option>)}
+                </select>
+              </label>
+            ) : (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                No hay mesas libres en salones con turno activo para recibir esta cuenta.
+              </div>
+            )}
+
+            {transferError && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800">{transferError}</p>}
+
+            <div className="flex justify-end gap-2 border-t border-stone-100 pt-3">
+              <button type="button" disabled={isTransferring} onClick={() => setIsTransferModalOpen(false)} className="rounded-xl border border-stone-200 px-4 py-2.5 text-xs font-bold text-stone-600 hover:bg-stone-50 disabled:opacity-50">Cancelar</button>
+              <button type="button" disabled={!transferTargetId || transferTargets.length === 0 || isTransferring} onClick={() => void handleConfirmTableTransfer()} className="inline-flex items-center gap-2 rounded-xl bg-stone-900 px-4 py-2.5 text-xs font-bold text-white hover:bg-stone-800 disabled:cursor-not-allowed disabled:opacity-50">
+                <ArrowRightLeft className="h-3.5 w-3.5" />
+                {isTransferring ? 'Confirmando…' : 'Confirmar traslado'}
               </button>
             </div>
           </div>

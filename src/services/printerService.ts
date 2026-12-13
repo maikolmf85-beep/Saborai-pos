@@ -1200,6 +1200,7 @@ export class PrinterService {
   /** Sends only unacknowledged quantity deltas, with a persistent per-order/per-printer checkpoint. */
   public async printPendingKitchenBarOrder(order: {
     tableId: string;
+    printTrackingKey?: string;
     orderNumber: string;
     tableName: string;
     server: string;
@@ -1208,7 +1209,7 @@ export class PrinterService {
   }): Promise<PrintResult[]> {
     const kitchenItems = order.items.filter(item => item.station === 'Cocina' || item.category === 'Cocina' || (!item.station && item.category !== 'Bar'));
     const barItems = order.items.filter(item => item.station === 'Bar' || item.category === 'Bar');
-    const orderKey = `${order.tableId}:${order.orderNumber}`;
+    const orderKey = order.printTrackingKey || `${order.tableId}:${order.orderNumber}`;
     const results: PrintResult[] = [];
 
     for (const [station, role, items] of [

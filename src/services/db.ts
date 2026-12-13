@@ -228,6 +228,47 @@ export class SaboraiLocalDB {
     });
   }
 
+  /** Persist a group of rows in one IndexedDB transaction; reject on any failure. */
+  async saveItemsAtomically(storeName: string, items: any[]): Promise<void> {
+    if (!Array.isArray(items) || items.length === 0) return;
+    if (!this.db) await this.init();
+    if (!this.db) {
+      const entries = items.map(item => {
+        const itemKey = item?.id || item?.clave50Digitos || item?.tenantId;
+        if (!itemKey) throw new Error(`No se encontró una clave para ${storeName}.`);
+        return [`saborai_${storeName}_${itemKey}`, JSON.stringify(item)] as const;
+      });
+      const previous = new Map<string, string | null>();
+      try {
+        for (const [key] of entries) previous.set(key, localStorage.getItem(key));
+        for (const [key, value] of entries) localStorage.setItem(key, value);
+      } catch (error) {
+        for (const [key, value] of previous) {
+          try {
+            if (value === null) localStorage.removeItem(key);
+            else localStorage.setItem(key, value);
+          } catch {}
+        }
+        throw error;
+      }
+      return;
+    }
+
+    return new Promise((resolve, reject) => {
+      let tx: IDBTransaction;
+      try {
+        tx = this.db!.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        items.forEach(item => store.put(item));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error(`No se pudieron guardar juntas las filas de ${storeName}.`));
+        tx.onabort = () => reject(tx.error || new Error(`Se canceló el guardado atómico de ${storeName}.`));
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
+
   async getAllItems<T>(storeName: string): Promise<T[]> {
     if (!this.db) await this.init();
     if (!this.db) {
