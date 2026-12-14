@@ -36,6 +36,7 @@ import { initialTenant, initialTables, sampleMenuItems } from './data/mockData';
 import { Table, TenantInfo, SubscriptionPlan, SubscriptionStatus, UserProfile, MenuItem, KDSOrder } from './types';
 import { localDB } from './services/db';
 import { posCloudService, OrderPaymentServerResult, SaleCloudPayload, salePaymentOperationId } from './services/posCloudService';
+import { clearCachedAuthIdentity } from './services/authSessionCache';
 import { employeeCreditService } from './services/employeeCreditService';
 import { createEmployeeSession, fetchEmployeeRoster, syncEmployeeRoster, withoutEmployeePin } from './services/employeeSessionService';
 import { soundService } from './services/soundEffects';
@@ -407,6 +408,10 @@ export function App() {
     const validateSession = async () => {
       const token = localStorage.getItem('saborai_token');
       if (!token) {
+        if (isCloudTenantUuid(tenant.id)) {
+          clearCachedAuthIdentity(localStorage);
+          setCurrentUser(null);
+        }
         setIsLoadingAuth(false);
         return;
       }
@@ -514,9 +519,14 @@ export function App() {
           } catch {}
         } else {
           // Token invalid or expired
-          localStorage.removeItem('saborai_token');
-          localStorage.removeItem('saborai_account_user_id');
-          localStorage.removeItem('saborai_employee_id');
+          if (isCloudTenantUuid(tenant.id)) {
+            clearCachedAuthIdentity(localStorage);
+            setCurrentUser(null);
+          } else {
+            localStorage.removeItem('saborai_token');
+            localStorage.removeItem('saborai_account_user_id');
+            localStorage.removeItem('saborai_employee_id');
+          }
         }
       } catch (err) {
         console.error('Failed to validate session', err);
