@@ -11,7 +11,8 @@
     "test:nyza": "node --experimental-strip-types --test tests/nyza-action-validation.test.mjs",
     "test:table-map-order-flow": "node --experimental-strip-types --test tests/table-map-order-flow.test.mjs",
     "test:shift-opening-zones": "node --experimental-strip-types --test tests/shift-opening-zones.test.mjs",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:modifiers": "node --experimental-strip-types --test tests/modifierRecommendationService.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.128.0",
