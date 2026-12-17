@@ -2,15 +2,11 @@ import { supabaseClient } from '../lib/supabaseClient';
 import { persistTableLayoutWithClient } from './tableLayoutConcurrency';
 import { validateTableLayout } from './tableLayoutValidation';
 import type { TableLayoutReadResult, TableLayoutRecord } from './tableLayoutValidation';
+import { isCloudTenantUuid } from './cloudTenantUuid';
 
 export { projectTableLayout, tableLayoutSignature, validateTableLayout } from './tableLayoutValidation';
 export type { TableLayoutItem, TableLayoutReadResult, TableLayoutRecord, TableLayoutShape } from './tableLayoutValidation';
-
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-export function isCloudTenantUuid(tenantId: string | null | undefined): tenantId is string {
-  return typeof tenantId === 'string' && UUID_PATTERN.test(tenantId);
-}
+export { isCloudTenantUuid } from './cloudTenantUuid';
 
 function asRecord(data: any): TableLayoutRecord | null {
   if (!data) return null;

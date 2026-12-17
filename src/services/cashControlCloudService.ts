@@ -3,6 +3,7 @@ import { getTenantItem } from './tenantStorage';
 import { isSupabaseConfigured, supabaseClient } from '../lib/supabaseClient';
 import { archiveCashRegisterInCloud, getVisibleCashRegisters } from './cashRegisterDeletion';
 import { createTenantBranch } from './tenantBranches';
+import { isCloudTenantUuid } from './cloudTenantUuid';
 
 const DEVICE_KEY_STORAGE = 'saborai_cash_control_device_key';
 const MIGRATION_MARKER_PREFIX = 'saborai_cash_control_migration:';
@@ -80,6 +81,7 @@ export interface CashControlMigrationPreview {
 export interface CashControlMigrationResult {
   importedRegisters: number;
   importedShifts: number;
+  confirmedShiftIds: string[];
   assignedTerminal: boolean;
   skippedExisting: number;
   conflicts: string[];
@@ -127,6 +129,10 @@ class CashControlCloudService {
     return Boolean(isSupabaseConfigured && supabaseClient);
   }
 
+  isAvailableForTenant(tenantId: string | null | undefined): boolean {
+    return this.isAvailable() && isCloudTenantUuid(tenantId);
+  }
+
   getMigrationMarker(tenantId: string): string | null {
     if (typeof window === 'undefined' || !tenantId) return null;
     return localStorage.getItem(`${MIGRATION_MARKER_PREFIX}${tenantId}`);
@@ -139,6 +145,7 @@ class CashControlCloudService {
   }
 
   async deactivateCashRegister(tenantId: string, localRegisterId: string): Promise<void> {
+    if (!isCloudTenantUuid(tenantId)) throw new Error('Tenant ID debe ser un UUID válido para modificar cajas en Supabase.');
     if (!supabaseClient) throw new Error('Supabase no está configurado en este dispositivo.');
     const client = supabaseClient;
     await archiveCashRegisterInCloud(tenantId, localRegisterId, {
@@ -177,7 +184,7 @@ class CashControlCloudService {
   }
 
   async getCloudSnapshot(tenantId: string): Promise<CashControlCloudSnapshot> {
-    if (!tenantId) throw new Error('Tenant ID es requerido para cargar cajas y turnos.');
+    if (!isCloudTenantUuid(tenantId)) throw new Error('Tenant ID debe ser un UUID válido para cargar cajas y turnos.');
     if (!supabaseClient) throw new Error('Supabase no está configurado en este dispositivo.');
 
     const [branchesResult, registersResult, shiftsResult, terminalResult] = await Promise.all([
@@ -289,6 +296,7 @@ class CashControlCloudService {
   }
 
   async previewLocalMigration(tenantId: string): Promise<CashControlMigrationPreview> {
+    if (!isCloudTenantUuid(tenantId)) throw new Error('Tenant ID debe ser un UUID válido para preparar la migración de cajas y turnos.');
     const localRegisters = getTenantItem<CashRegister[]>('cash_registers', tenantId) || [];
     const activeMap = getTenantItem<Record<string, CashShift>>('shifts_map', tenantId) || {};
     const localActiveShifts = Object.values(activeMap).filter(Boolean);
@@ -326,6 +334,7 @@ class CashControlCloudService {
   }
 
   async importLocalConfiguration(tenantId: string, options: { deviceName?: string; overwriteExisting?: boolean } = {}): Promise<CashControlMigrationResult> {
+    if (!isCloudTenantUuid(tenantId)) throw new Error('Tenant ID debe ser un UUID válido para importar cajas y turnos.');
     if (!supabaseClient) throw new Error('Supabase no está configurado en este dispositivo.');
     const preview = await this.previewLocalMigration(tenantId);
     const deviceKey = preview.deviceKey;
@@ -376,9 +385,11 @@ class CashControlCloudService {
     }
 
     let importedShifts = 0;
+    const confirmedShiftIds: string[] = [];
+    const pendingShifts = getTenantItem<Record<string, CashShift>>('shifts_outbox', tenantId) || {};
     const allLocalShifts = uniqueShifts(
-      getTenantItem<Record<string, CashShift>>('shifts_map', tenantId),
-      getTenantItem<CashShift[]>('shifts_history', tenantId) || []
+      { ...(getTenantItem<Record<string, CashShift>>('shifts_map', tenantId) || {}), ...pendingShifts },
+      [...(getTenantItem<CashShift[]>('shifts_history', tenantId) || []), ...Object.values(pendingShifts)]
     );
     for (const shift of allLocalShifts) {
       const register = importedRegisterIds.get(shift.cashRegisterId || '');
@@ -389,6 +400,11 @@ class CashControlCloudService {
       const status = shift.status === 'OPEN' ? 'OPEN' : shift.status === 'CLOSING' ? 'CLOSED' : shift.status;
       const existing = cloud.shifts.find(remote => remote.legacy_id === shift.id);
       if (existing) {
+        if (existing.cash_register_id !== register.id) {
+          conflicts.push(`El turno ${shift.shiftNumber} ya existe en otra caja de Supabase; se conserva como pendiente.`);
+          continue;
+        }
+        confirmedShiftIds.push(shift.id);
         skippedExisting += 1;
         continue;
       }
@@ -424,8 +440,12 @@ class CashControlCloudService {
         legacy_id: shift.id,
         source_device_key: deviceKey
       }).select('id').single();
-      if (result.error) conflicts.push(`No se pudo importar el turno ${shift.shiftNumber}: ${result.error.message}`);
-      else importedShifts += 1;
+      if (result.error || !result.data) {
+        conflicts.push(`No se pudo importar el turno ${shift.shiftNumber}: ${result.error?.message || 'respuesta vacía'}`);
+      } else {
+        importedShifts += 1;
+        confirmedShiftIds.push(shift.id);
+      }
     }
 
     const currentLocalId = getTenantItem<string>('current_terminal_id', tenantId);
@@ -447,7 +467,7 @@ class CashControlCloudService {
 
     const marker = new Date().toISOString();
     this.setMigrationMarker(tenantId, marker);
-    return { importedRegisters, importedShifts, assignedTerminal, skippedExisting, conflicts, migrationMarker: marker };
+    return { importedRegisters, importedShifts, confirmedShiftIds, assignedTerminal, skippedExisting, conflicts, migrationMarker: marker };
   }
 
   private async resolveBranch(tenantId: string, branchCode: string, branches: CloudBranch[]): Promise<CloudBranch> {
@@ -466,7 +486,7 @@ class CashControlCloudService {
   }
 
   subscribe(tenantId: string, onChange: () => void): () => void {
-    if (!supabaseClient || !tenantId) return () => undefined;
+    if (!isCloudTenantUuid(tenantId) || !supabaseClient) return () => undefined;
     const channel = supabaseClient
       .channel(`tenant-${tenantId}-cash-control`, { config: { private: true } })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_cash_registers', filter: `tenant_id=eq.${tenantId}` }, onChange)

@@ -227,6 +227,22 @@ export function App() {
     }, 7000);
   };
 
+  useEffect(() => {
+    const handleCashControlSyncError = (event: Event) => {
+      const message = (event as CustomEvent<{ message?: unknown }>).detail?.message;
+      if (typeof message !== 'string' || !message.trim()) return;
+      addNotification({
+        id: `cash_control_sync_${Date.now()}`,
+        type: 'SYNC_ERROR',
+        title: 'Error de sincronización de caja',
+        message: `El estado local se conserva. Detalle remoto: ${message}`,
+        timestamp: new Date()
+      });
+    };
+    window.addEventListener('saborai_cash_control_sync_error', handleCashControlSyncError);
+    return () => window.removeEventListener('saborai_cash_control_sync_error', handleCashControlSyncError);
+  }, []);
+
   // Mantener tenant.haciendaConfig reactivo cuando se actualiza desde HaciendaSettings
   useEffect(() => {
     const handleCfgUpdate = (e: any) => {
