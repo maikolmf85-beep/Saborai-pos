@@ -147,7 +147,9 @@ test('el servidor usa configuración fiscal y catálogo de servidor, y RPC trans
   const api = await source('../api/offline/sync.ts');
   const profile = await source('../api/tenant/profile.ts');
   const fiscal = await source('../api/_utils/fiscalConfig.ts');
+  const orderCatalog = await source('../api/_utils/offlineOrderCatalog.ts');
   const migration = await source('../supabase/migrations/20261208000000_atomic_order_payment_validation.sql');
+  const orderSyncMigration = await source('../supabase/migrations/20261208010000_atomic_order_sync_and_payment_scope.sql');
   const paymentNormalizer = await source('../api/_utils/orderPayment.ts');
   const syncPayment = api.slice(api.indexOf('async function syncPayment('), api.indexOf('async function findOrder('));
   const syncTable = api.slice(api.indexOf('async function syncTable('), api.indexOf('async function syncEmployeeCredit('));
@@ -155,9 +157,14 @@ test('el servidor usa configuración fiscal y catálogo de servidor, y RPC trans
   assert.doesNotMatch(syncPayment, /p_(?:simplified|include_service10|round_to_integer)|request\.(?:simplified|includeService10|roundToInteger)/);
   assert.doesNotMatch(syncPayment, /\.from\('pos_payments'\)\s*\.insert/);
   assert.match(syncTable, /readTenantFiscalSettings\(tenantId\)/);
-  assert.match(syncTable, /from\('pos_menu_items'\)/);
-  assert.match(syncTable, /resolveTrustedMenuLine\(catalogItem\.price, catalogItem\.modifiers, item\.selectedModifiers\)/);
-  assert.match(syncTable, /effectiveTaxRate\(catalogRate, orderFiscalSnapshot!\.taxRegime\)/);
+  assert.match(syncTable, /loadTrustedOfflineOrderItems\(\s*supabaseAdmin,\s*tenantId,\s*branch\.id,/);
+  assert.match(orderCatalog, /from\('pos_menu_items'\)/);
+  assert.match(orderCatalog, /\.eq\('tenant_id', tenantId\)/);
+  assert.match(orderCatalog, /\.or\(`branch_id\.is\.null,branch_id\.eq\.\$\{branchId\}`\)/);
+  assert.match(orderCatalog, /resolveTrustedMenuLine\(catalogItem\.price, catalogItem\.modifiers, item\.selectedModifiers\)/);
+  assert.match(orderCatalog, /effectiveTaxRate\(catalogRate, taxRegime\)/);
+  assert.match(orderCatalog, /rowTenantId !== tenantId \|\| \(rowBranchId !== null && rowBranchId !== branchId\)/);
+  assert.match(orderSyncMigration, /menu\.branch_id is null or menu\.branch_id = v_order\.branch_id/i);
   assert.match(profile, /tax_regime, include_service10_by_default, round_to_integer/);
   assert.match(profile, /updates\.tax_regime = regime/);
   assert.match(fiscal, /return \{ unitPrice: Math\.round\(total \* 100\) \/ 100, selectedModifiers: selected \}/);

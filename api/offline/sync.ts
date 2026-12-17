@@ -7,7 +7,8 @@ import { recordEmployeeCreditTransaction } from '../_utils/employeeCredit.js';
 import { handleEmployeeCreditRequest } from '../_utils/employeeCreditEndpoint.js';
 import { handleOrderPrintProgressRequest } from '../_utils/orderPrintProgressEndpoint.js';
 import { normalizeOrderPaymentRequest } from '../_utils/orderPayment.js';
-import { effectiveTaxRate, parseTaxRate, parseTaxRegime, resolveTrustedMenuLine } from '../_utils/fiscalConfig.js';
+import { parseTaxRegime } from '../_utils/fiscalConfig.js';
+import { loadTrustedOfflineOrderItems, type TrustedOfflineOrderItem } from '../_utils/offlineOrderCatalog.js';
 import {
   validateTableAccountTransferPayload,
   verifyAuthoritativeTableAccountTransferFingerprint
@@ -92,7 +93,7 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
   const activeOrder = table.activeOrder;
   let existingOrderRow: any = null;
   let orderFiscalSnapshot: { taxRegime: 'TRADITIONAL' | 'SIMPLIFIED'; includeService10: boolean; roundToInteger: boolean } | null = null;
-  let trustedOrderItems: Array<{ item: any; catalogItem: any; unitPrice: number; taxRate: number; selectedModifiers: unknown[] }> = [];
+  let trustedOrderItems: TrustedOfflineOrderItem[] = [];
   if (activeOrder && typeof activeOrder.orderNumber === 'string' && activeOrder.orderNumber.trim()) {
     const configured = await readTenantFiscalSettings(tenantId);
     const orderKey = `order:${tenantId}:${activeOrder.orderNumber.trim()}`;
@@ -117,36 +118,13 @@ async function syncTable(tenantId: string, userId: string, employeeId: string | 
 
     const items = Array.isArray(activeOrder.items) ? activeOrder.items : [];
     if (items.length > 0) {
-      const externalIds: string[] = items.map((item: any) => typeof item?.id === 'string' ? item.id.trim() : '');
-      if (externalIds.some((id: string) => !id || id.length > 160)) {
-        throw new Error('Una partida de la orden no tiene un identificador de menú válido.');
-      }
-      const uniqueIds = Array.from(new Set<string>(externalIds));
-      const catalogResult = await supabaseAdmin
-        .from('pos_menu_items')
-        .select('id, external_id, name, price, tax_rate, modifiers, station')
-        .eq('tenant_id', tenantId)
-        .is('branch_id', null)
-        .in('external_id', uniqueIds);
-      if (catalogResult.error) throw new Error('No se pudo verificar el catálogo fiscal del restaurante.');
-      const catalogByExternalId = new Map<string, any>((catalogResult.data || []).map((row: any) => [String(row.external_id), row] as [string, any]));
-      if (uniqueIds.some(id => !catalogByExternalId.has(id))) {
-        throw new Error('El artículo no está en el catálogo fiscal del servidor. Inicie sesión como administrador para sincronizar el menú y vuelva a intentar.');
-      }
-      trustedOrderItems = items.map((item: any) => {
-        const catalogItem = catalogByExternalId.get(String(item.id).trim()) as any;
-        const catalogRate = parseTaxRate(catalogItem.tax_rate);
-        if (catalogRate === null) throw new Error('El catálogo del servidor contiene una tasa IVA no permitida.');
-        const trustedLine = resolveTrustedMenuLine(catalogItem.price, catalogItem.modifiers, item.selectedModifiers);
-        if (!trustedLine) throw new Error(`El precio o los modificadores de «${catalogItem.name}» no coinciden con el catálogo autorizado.`);
-        return {
-          item,
-          catalogItem,
-          unitPrice: trustedLine.unitPrice,
-          taxRate: effectiveTaxRate(catalogRate, orderFiscalSnapshot!.taxRegime),
-          selectedModifiers: trustedLine.selectedModifiers
-        };
-      });
+      trustedOrderItems = await loadTrustedOfflineOrderItems(
+        supabaseAdmin,
+        tenantId,
+        branch.id,
+        items,
+        orderFiscalSnapshot.taxRegime
+      );
     }
   }
 
