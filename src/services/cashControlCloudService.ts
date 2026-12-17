@@ -2,6 +2,7 @@ import type { CashRegister, CashShift } from '../types/cashShift';
 import { getTenantItem } from './tenantStorage';
 import { isSupabaseConfigured, supabaseClient } from '../lib/supabaseClient';
 import { archiveCashRegisterInCloud, getVisibleCashRegisters } from './cashRegisterDeletion';
+import { createTenantBranch } from './tenantBranches';
 
 const DEVICE_KEY_STORAGE = 'saborai_cash_control_device_key';
 const MIGRATION_MARKER_PREFIX = 'saborai_cash_control_migration:';
@@ -456,20 +457,9 @@ class CashControlCloudService {
     if (branches.length === 1) return branches[0];
 
     if (branches.length === 0 && supabaseClient) {
-      const created = await supabaseClient
-        .from('pos_branches')
-        .insert({
-          tenant_id: tenantId,
-          name: 'Sucursal Principal',
-          code: normalizedCode,
-          timezone: 'America/Costa_Rica',
-          currency: 'CRC',
-          is_active: true
-        })
-        .select('id, tenant_id, code, name')
-        .single();
-      if (!created.error && created.data) return created.data as CloudBranch;
-      throw new Error(`No se pudo crear la sucursal principal (${normalizedCode}): ${created.error?.message || 'respuesta vacía'}`);
+      const token = typeof localStorage !== 'undefined' ? localStorage.getItem('saborai_token') : null;
+      if (!token) throw new Error('No hay una sesión autenticada para crear la sucursal.');
+      return await createTenantBranch(tenantId, normalizedCode, token);
     }
 
     throw new Error(`No se encontró una sucursal para el código ${branchCode || '(vacío)'} del tenant ${tenantId}.`);
