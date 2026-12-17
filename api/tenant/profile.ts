@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { supabaseAdmin as supabase } from '../_utils/supabase.js';
 import { handleOptions, requireAuth, requireRole, setCorsHeaders } from '../_utils/security.js';
+import { ensureTenantBranch } from '../_utils/tenantBranches.js';
 import { cleanTenantZones, updateTenantZonesInSupabase } from '../_utils/tenantZones.js';
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
@@ -28,6 +29,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   if (req.method === 'GET') {
     return res.status(200).json({ success: true, zones: cleanTenantZones(tenant.zones) || [] });
+  }
+
+  const body = req.body && typeof req.body === 'object'
+    ? req.body as { action?: unknown; branchCode?: unknown }
+    : {};
+  if (req.method === 'POST' && body.action === 'ensureBranch') {
+    try {
+      const branch = await ensureTenantBranch(supabase, tenant.id, body.branchCode);
+      return res.status(200).json({ success: true, branch });
+    } catch (error) {
+      console.error('[Tenant Profile] Error creando sucursal:', error);
+      return res.status(500).json({ error: 'No se pudo crear la sucursal principal.' });
+    }
   }
 
   const requestedZones = (req.body as { zones?: unknown } | undefined)?.zones;

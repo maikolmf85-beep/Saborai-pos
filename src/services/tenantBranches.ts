@@ -20,13 +20,13 @@ export async function createTenantBranch(
   if (!token.trim()) throw new Error('No hay una sesión autenticada para crear la sucursal.');
 
   const normalizedCode = normalizeBranchCode(branchCode);
-  const response = await request('/api/tenant/branches', {
+  const response = await request('/api/tenant/profile', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`
     },
-    body: JSON.stringify({ branchCode: normalizedCode })
+    body: JSON.stringify({ action: 'ensureBranch', branchCode: normalizedCode })
   });
   const result = await response.json().catch(() => null) as {
     success?: boolean;

@@ -26,8 +26,6 @@ function apiDevPlugin(): Plugin {
           targetModule = '/api/tenant/onboarding.ts';
         } else if (cleanPath === '/api/tenant/profile') {
           targetModule = '/api/tenant/profile.ts';
-        } else if (cleanPath === '/api/tenant/branches') {
-          targetModule = '/api/tenant/branches.ts';
         } else if (cleanPath === '/api/admin/metrics') {
           targetModule = '/api/admin/metrics.ts';
         } else if (cleanPath === '/api/offline/sync') {

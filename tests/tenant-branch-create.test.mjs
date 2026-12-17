@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { ensureTenantBranch, normalizeTenantBranchCode } from '../api/_utils/tenantBranches.ts';
 import { createTenantBranch } from '../src/services/tenantBranches.ts';
 
@@ -94,10 +94,10 @@ test('el cliente usa POST con Bearer y no envía un tenant_id manipulable', asyn
     return Response.json({ success: true, branch });
   });
   assert.deepEqual(result, branch);
-  assert.equal(calls[0].url, '/api/tenant/branches');
+  assert.equal(calls[0].url, '/api/tenant/profile');
   assert.equal(calls[0].init.method, 'POST');
   assert.equal(calls[0].init.headers.Authorization, 'Bearer jwt-test');
-  assert.deepEqual(JSON.parse(calls[0].init.body), { branchCode: '007' });
+  assert.deepEqual(JSON.parse(calls[0].init.body), { action: 'ensureBranch', branchCode: '007' });
 });
 
 test('el cliente rechaza 404 y respuestas de otra sucursal/tenant', async () => {
@@ -112,8 +112,17 @@ test('el cliente rechaza 404 y respuestas de otra sucursal/tenant', async () => 
   }), /sesión autenticada/);
 });
 
-test('Vite enruta localmente los endpoints de perfil/salones y sucursal', async () => {
+test('Vite enruta localmente profile y ya no depende de una ruta serverless separada de sucursal', async () => {
   const config = await readFile(new URL('../vite.config.ts', import.meta.url), 'utf8');
   assert.match(config, /cleanPath === '\/api\/tenant\/profile'\)\s*\{\s*targetModule = '\/api\/tenant\/profile\.ts';/);
-  assert.match(config, /cleanPath === '\/api\/tenant\/branches'\)\s*\{\s*targetModule = '\/api\/tenant\/branches\.ts';/);
+  assert.doesNotMatch(config, /cleanPath === '\/api\/tenant\/branches'/);
+});
+
+test('el proyecto mantiene 12 o menos funciones serverless de API', async () => {
+  const apiFiles = await readdir(new URL('../api/', import.meta.url), { recursive: true });
+  const routeFiles = apiFiles.filter(file =>
+    /\.(?:[cm]?[jt]s)$/.test(file)
+      && !file.split(/[\\/]/).some(segment => segment.startsWith('_'))
+  );
+  assert.equal(routeFiles.length, 12, `Rutas encontradas: ${routeFiles.join(', ')}`);
 });
