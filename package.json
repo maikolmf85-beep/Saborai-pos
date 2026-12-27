@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
+    "typecheck": "tsc -b --pretty false && tsc -p tsconfig.api.json --noEmit --pretty false",
     "test": "node --experimental-strip-types --import ./tests/register-tilopay-typescript-loader.mjs --test tests/*.test.mjs",
     "test:nyza": "node --experimental-strip-types --test tests/nyza-action-validation.test.mjs",
     "test:table-map-order-flow": "node --experimental-strip-types --test tests/table-map-order-flow.test.mjs",
