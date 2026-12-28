@@ -9,8 +9,10 @@ import { buildEmployeeTokenClaims, isEmployeeRole, normalizeEmployeeRoster } fro
 import { processTilopaySubscription } from './_utils/tilopayClient.js';
 import { consumeTilopaySignupHandoff, getTilopaySignupHandoff } from './_utils/tilopaySignupHandoff.js';
 import { consumePasswordResetToken, createPasswordResetToken } from './_utils/passwordReset.js';
+import type { GoTrueClient } from '@supabase/auth-js';
 
 const resendApiKey = process.env.RESEND_API_KEY;
+const supabaseAdminAuth = supabase.auth as GoTrueClient;
 
 function escapeHtml(value: unknown): string {
   return String(value || '')
@@ -23,19 +25,19 @@ function escapeHtml(value: unknown): string {
 
 async function ensureSupabaseAuthIdentity(email: string, password: string): Promise<string | null> {
   try {
-    const created = await supabase.auth.admin.createUser({
+    const created = await supabaseAdminAuth.admin.createUser({
       email: email.toLowerCase(),
       password,
       email_confirm: true
     });
     if (created.data.user?.id) return created.data.user.id;
 
-    const listed = await supabase.auth.admin.listUsers({ page: 1, perPage: 1000 });
+    const listed = await supabaseAdminAuth.admin.listUsers({ page: 1, perPage: 1000 });
     const existing = listed.data.users.find(user => user.email?.toLowerCase() === email.toLowerCase());
     return existing?.id || null;
   } catch {
     try {
-      const listed = await supabase.auth.admin.listUsers({ page: 1, perPage: 1000 });
+      const listed = await supabaseAdminAuth.admin.listUsers({ page: 1, perPage: 1000 });
       const existing = listed.data.users.find(user => user.email?.toLowerCase() === email.toLowerCase());
       if (existing?.id) return existing.id;
     } catch {
@@ -49,7 +51,8 @@ async function ensureSupabaseAuthIdentity(email: string, password: string): Prom
 async function getSupabaseSession(email: string, password: string) {
   if (!supabaseAuth) return null;
   try {
-    const result = await supabaseAuth.auth.signInWithPassword({ email: email.toLowerCase(), password });
+    const authClient = supabaseAuth.auth as Pick<GoTrueClient, 'signInWithPassword'>;
+    const result = await authClient.signInWithPassword({ email: email.toLowerCase(), password });
     return result.data.session || null;
   } catch {
     console.warn('[Auth Bridge] No se pudo obtener sesión Supabase.');
@@ -673,7 +676,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         const authUserId = resetUser.auth_user_id;
         if (authUserId) {
-          const { error: authPasswordError } = await supabase.auth.admin.updateUserById(authUserId, {
+          const { error: authPasswordError } = await supabaseAdminAuth.admin.updateUserById(authUserId, {
             password: newPassword
           });
           if (authPasswordError) {
