@@ -1,4 +1,4 @@
-import { UserProfile } from '../types';
+import type { UserProfile } from '../types';
 import { getTenantItem, setTenantItem } from './tenantStorage';
 
 export type AuditAction =

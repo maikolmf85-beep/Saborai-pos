@@ -1,5 +1,5 @@
 // SaborAI POS - Cash Shift Service Multi-Caja (Apertura, Movimientos, Arqueo Ciego y Reporte Z por Terminal)
-import { 
+import type {
   CashShift, 
   CashMovement, 
   CashMovementType, 
@@ -11,16 +11,18 @@ import {
   DataphoneClosingEntry,
   CashShiftParticipant
 } from '../types/cashShift';
-import { UserProfile, TenantInfo } from '../types';
+import type { UserProfile, TenantInfo } from '../types';
 import { clearLegacyCashControlData, getTenantItem, removeTenantItem, setTenantItem } from './tenantStorage';
 import { auditService } from './auditService';
 import { cashControlCloudService } from './cashControlCloudService';
 import { deleteCashRegisterFromState } from './cashRegisterDeletion';
+import { mergePendingLocalRegisters, mergePendingLocalShifts, reconcileAfterCloudSnapshot } from './cashRegisterSyncState';
 
 const TENANT_KEY_ACTIVE_SHIFTS_MAP = 'shifts_map';
 const TENANT_KEY_CURRENT_TERMINAL_ID = 'current_terminal_id';
 const TENANT_KEY_CASH_REGISTERS = 'cash_registers';
 const TENANT_KEY_SHIFTS_HISTORY = 'shifts_history';
+const TENANT_KEY_CASH_SYNC_PENDING = 'cash_sync_pending';
 
 export const DEFAULT_REGISTERS: CashRegister[] = [
   {
@@ -36,7 +38,11 @@ export const DEFAULT_REGISTERS: CashRegister[] = [
   }
 ];
 
-class CashShiftService {
+export type CashShiftCloudDependency = Pick<typeof cashControlCloudService, 'isAvailable' | 'subscribe' | 'getCloudSnapshot' | 'toLocalState' | 'importLocalConfiguration' | 'deactivateCashRegister'>;
+
+export type CashShiftAuditDependency = Pick<typeof auditService, 'record'>;
+
+export class CashShiftService {
   private registers: CashRegister[] = [];
   private currentTerminalId: string = '';
   private activeShiftsMap: Record<string, CashShift> = {}; // key: registerId (e.g. 'caja-01')
@@ -44,37 +50,56 @@ class CashShiftService {
   private tenantId: string | null = null;
   private cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
   private cloudSyncInFlight = false;
+  private cloudSyncPending = false;
+  private localMutationRevision = 0;
   private cloudHydrating = false;
   private cloudRealtimeUnsubscribe: (() => void) | null = null;
+  private cloudRefreshRevision = 0;
+  private tenantContextRevision = 0;
+  private readonly cloud: CashShiftCloudDependency;
+  private readonly audit: CashShiftAuditDependency;
 
-  constructor() {
+  constructor(dependencies: { cloud?: CashShiftCloudDependency; audit?: CashShiftAuditDependency } = {}) {
+    this.cloud = dependencies.cloud || cashControlCloudService;
+    this.audit = dependencies.audit || auditService;
     this.resetInMemoryState();
   }
 
   setTenantContext(tenantId: string): void {
     if (!tenantId || this.tenantId === tenantId) return;
+    this.tenantContextRevision += 1;
     this.tenantId = tenantId;
+    const hasPersistedPendingSync = getTenantItem<boolean>(TENANT_KEY_CASH_SYNC_PENDING, tenantId) === true;
     if (this.cloudSyncTimer) {
       clearTimeout(this.cloudSyncTimer);
       this.cloudSyncTimer = null;
     }
-    if (cashControlCloudService.isAvailable()) {
-      // Supabase es la fuente de verdad. No reutilizar catálogos/turnos antiguos
-      // que puedan volver a insertarse después de un Ctrl+Shift+R.
-      this.registers = [];
-      this.currentTerminalId = '';
-      this.activeShiftsMap = {};
-      this.shiftsHistory = [];
-      clearLegacyCashControlData();
-      removeTenantItem(TENANT_KEY_CASH_REGISTERS, tenantId);
-      removeTenantItem(TENANT_KEY_CURRENT_TERMINAL_ID, tenantId);
-      removeTenantItem(TENANT_KEY_ACTIVE_SHIFTS_MAP, tenantId);
-      removeTenantItem(TENANT_KEY_SHIFTS_HISTORY, tenantId);
+    this.cloudSyncPending = hasPersistedPendingSync;
+    this.localMutationRevision = 0;
+    this.cloudRefreshRevision += 1;
+    if (this.cloud.isAvailable()) {
+      if (hasPersistedPendingSync) {
+        // Solo se conserva la caché si el sync previo dejó un marcador explícito;
+        // una caché antigua sin ese marcador nunca se importa automáticamente.
+        this.loadFromStorage();
+      } else {
+        // Supabase es la fuente de verdad. No reutilizar catálogos/turnos antiguos
+        // que puedan volver a insertarse después de un Ctrl+Shift+R.
+        this.registers = [];
+        this.currentTerminalId = '';
+        this.activeShiftsMap = {};
+        this.shiftsHistory = [];
+        clearLegacyCashControlData();
+        removeTenantItem(TENANT_KEY_CASH_REGISTERS, tenantId);
+        removeTenantItem(TENANT_KEY_CURRENT_TERMINAL_ID, tenantId);
+        removeTenantItem(TENANT_KEY_ACTIVE_SHIFTS_MAP, tenantId);
+        removeTenantItem(TENANT_KEY_SHIFTS_HISTORY, tenantId);
+      }
     } else {
       this.loadFromStorage();
     }
     this.cloudRealtimeUnsubscribe?.();
-    this.cloudRealtimeUnsubscribe = cashControlCloudService.subscribe(tenantId, () => {
+    this.cloudRealtimeUnsubscribe = this.cloud.subscribe(tenantId, () => {
       void this.refreshFromCloud();
     });
     void this.reconcileWithCloud(tenantId);
@@ -126,7 +151,10 @@ class CashShiftService {
       setTenantItem(TENANT_KEY_CURRENT_TERMINAL_ID, this.currentTerminalId, this.tenantId);
       setTenantItem(TENANT_KEY_ACTIVE_SHIFTS_MAP, this.activeShiftsMap, this.tenantId);
       setTenantItem(TENANT_KEY_SHIFTS_HISTORY, this.shiftsHistory, this.tenantId);
-      if (syncCloud) this.queueCloudSync();
+      if (syncCloud) {
+        this.localMutationRevision += 1;
+        this.queueCloudSync();
+      }
     } catch (e) {
       console.warn('Error saving shifts to storage:', e);
     }
@@ -135,7 +163,7 @@ class CashShiftService {
   // --- Cash Registers Management ---
 
   getCashRegisters(): CashRegister[] {
-    if (this.registers.length === 0 && !cashControlCloudService.isAvailable()) {
+    if (this.registers.length === 0 && !this.cloud.isAvailable()) {
       this.registers = [...DEFAULT_REGISTERS];
       this.saveToStorage();
     }
@@ -248,8 +276,8 @@ class CashShiftService {
       this.currentTerminalId,
       id,
       async () => {
-        if (tenantId && cashControlCloudService.isAvailable()) {
-          await cashControlCloudService.deactivateCashRegister(tenantId, id);
+        if (tenantId && this.cloud.isAvailable()) {
+          await this.cloud.deactivateCashRegister(tenantId, id);
         }
       }
     );
@@ -329,7 +357,7 @@ class CashShiftService {
     linkedZone?: string,
     linkedZones?: string[]
   ): CashShift {
-    if (cashControlCloudService.isAvailable() && this.registers.length === 0) {
+    if (this.cloud.isAvailable() && this.registers.length === 0) {
       throw new Error('No hay cajas configuradas en la nube. Crea una caja antes de abrir un turno.');
     }
     const targetRegisterId = registerId || this.currentTerminalId || 'caja-01';
@@ -419,7 +447,7 @@ class CashShiftService {
 
     this.activeShiftsMap[targetRegisterId] = newShift;
     this.saveToStorage();
-    auditService.record({
+    this.audit.record({
       tenantId: newShift.tenantId,
       action: 'SHIFT_OPENED',
       actor: openedByUser,
@@ -478,7 +506,7 @@ class CashShiftService {
 
     this.saveToStorage();
     if (params.tenantId) {
-      auditService.record({
+      this.audit.record({
         tenantId: params.tenantId,
         action: 'SALE_RECORDED',
         actor: params.actor,
@@ -492,32 +520,52 @@ class CashShiftService {
   }
 
   private queueCloudSync(): void {
-    if (this.cloudHydrating || !this.tenantId || !cashControlCloudService.isAvailable()) return;
+    if (this.cloudHydrating || !this.tenantId || !this.cloud.isAvailable()) return;
+    this.cloudSyncPending = true;
+    setTenantItem(TENANT_KEY_CASH_SYNC_PENDING, true, this.tenantId);
     if (this.cloudSyncTimer) clearTimeout(this.cloudSyncTimer);
     this.cloudSyncTimer = setTimeout(() => {
+      this.cloudSyncTimer = null;
       void this.syncToCloud();
     }, 800);
   }
 
   private async syncToCloud(): Promise<void> {
-    if (this.cloudSyncInFlight || !this.tenantId || !cashControlCloudService.isAvailable()) return;
+    if (this.cloudSyncInFlight || !this.tenantId || !this.cloud.isAvailable()) return;
     this.cloudSyncInFlight = true;
+    const revisionAtStart = this.localMutationRevision;
+    const contextRevisionAtStart = this.tenantContextRevision;
+    const tenantAtStart = this.tenantId;
     try {
-      const result = await cashControlCloudService.importLocalConfiguration(this.tenantId, {
+      const result = await this.cloud.importLocalConfiguration(tenantAtStart, {
         deviceName: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 120) : 'Dispositivo POS'
       });
       // Si PostgreSQL rechazó una operación por concurrencia (por ejemplo, dos
       // dispositivos abriendo la misma caja), el estado confirmado prevalece.
-      if (result.conflicts.length > 0) await this.refreshFromCloud();
+      if (contextRevisionAtStart === this.tenantContextRevision && tenantAtStart === this.tenantId && result.conflicts.length > 0) {
+        await this.refreshFromCloud();
+      }
+      if (contextRevisionAtStart === this.tenantContextRevision && tenantAtStart === this.tenantId && this.localMutationRevision === revisionAtStart && result.conflicts.length === 0) {
+        this.cloudSyncPending = false;
+        removeTenantItem(TENANT_KEY_CASH_SYNC_PENDING, tenantAtStart);
+      }
     } catch (error) {
       console.warn('[CashControl] No se pudo sincronizar con Supabase; se conserva la caché local:', error);
     } finally {
       this.cloudSyncInFlight = false;
+      // El timer de una mutación del tenant actual puede haber vencido mientras
+      // una petición anterior (incluso de otro tenant) seguía en vuelo.
+      // Reprogramarlo aquí evita que el retorno de A deje a B sin sincronizar.
+      if (this.cloudSyncPending && this.tenantId && this.cloud.isAvailable()) {
+        if (contextRevisionAtStart !== this.tenantContextRevision || tenantAtStart !== this.tenantId || this.localMutationRevision !== revisionAtStart) {
+          this.queueCloudSync();
+        }
+      }
     }
   }
 
   private async reconcileWithCloud(tenantId: string): Promise<void> {
-    if (!cashControlCloudService.isAvailable()) return;
+    if (!this.cloud.isAvailable()) return;
     try {
       // Al iniciar o cambiar de tenant, Supabase es la fuente de verdad.
       // La importación local solo debe ejecutarse por una acción explícita de migración;
@@ -525,24 +573,46 @@ class CashShiftService {
       await this.refreshFromCloud();
     } catch (error) {
       console.warn('[CashControl] Supabase no disponible; el POS continúa offline:', error);
+    } finally {
+      if (tenantId === this.tenantId && this.cloudSyncPending) this.queueCloudSync();
     }
   }
 
   private async refreshFromCloud(): Promise<void> {
-    if (!this.tenantId || !cashControlCloudService.isAvailable()) return;
+    if (!this.tenantId || !this.cloud.isAvailable()) return;
+    const refreshRevision = ++this.cloudRefreshRevision;
+    const tenantAtStart = this.tenantId;
     try {
-      const snapshot = await cashControlCloudService.getCloudSnapshot(this.tenantId);
-      const state = cashControlCloudService.toLocalState(snapshot);
-      this.cloudHydrating = true;
-      this.registers = state.registers;
-      this.activeShiftsMap = state.activeShiftsMap;
-      this.shiftsHistory = state.shiftsHistory;
-      if (state.currentTerminalId && this.registers.some(register => register.id === state.currentTerminalId)) {
-        this.currentTerminalId = state.currentTerminalId;
-      } else if (!this.registers.some(register => register.id === this.currentTerminalId)) {
-        this.currentTerminalId = (this.registers.find(register => register.isDefault) || this.registers[0])?.id || '';
-      }
-      this.saveToStorage(false);
+      await reconcileAfterCloudSnapshot({
+        load: () => this.cloud.getCloudSnapshot(tenantAtStart),
+        readLocal: () => ({
+          registers: this.registers,
+          activeShiftsMap: this.activeShiftsMap,
+          shiftsHistory: this.shiftsHistory
+        }),
+        hasPendingSync: () => Boolean(this.cloudSyncTimer || this.cloudSyncInFlight || this.cloudSyncPending),
+        apply: (snapshot, local, hasPendingSync) => {
+          if (refreshRevision !== this.cloudRefreshRevision || tenantAtStart !== this.tenantId) return;
+          const state = this.cloud.toLocalState(snapshot);
+          const pendingShifts = mergePendingLocalShifts(
+            state.activeShiftsMap,
+            state.shiftsHistory,
+            local.activeShiftsMap,
+            local.shiftsHistory,
+            hasPendingSync
+          );
+          this.cloudHydrating = true;
+          this.registers = mergePendingLocalRegisters(state.registers, local.registers, hasPendingSync);
+          this.activeShiftsMap = pendingShifts.active;
+          this.shiftsHistory = pendingShifts.history;
+          if (state.currentTerminalId && this.registers.some(register => register.id === state.currentTerminalId)) {
+            this.currentTerminalId = state.currentTerminalId;
+          } else if (!this.registers.some(register => register.id === this.currentTerminalId)) {
+            this.currentTerminalId = (this.registers.find(register => register.isDefault) || this.registers[0])?.id || '';
+          }
+          this.saveToStorage(false);
+        }
+      });
     } catch (error) {
       console.warn('[CashControl] No se pudo refrescar el estado cloud:', error);
     } finally {
@@ -836,4 +906,8 @@ class CashShiftService {
   }
 }
 
-export const cashShiftService = new CashShiftService();
+export function createCashShiftService(dependencies: { cloud?: CashShiftCloudDependency; audit?: CashShiftAuditDependency } = {}): CashShiftService {
+  return new CashShiftService(dependencies);
+}
+
+export const cashShiftService = createCashShiftService();
