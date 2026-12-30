@@ -1,293 +1,109 @@
-import type { RealtimeChannel } from '@supabase/supabase-js';
-import { supabaseClient } from '../lib/supabaseClient';
-import { getTenantItem, setTenantItem } from './tenantStorage';
-import type { TableReservation, TableReservationInput, TableReservationStatus } from '../types/tableReservation';
+import type { TableReservation, TableReservationInput, TableReservationStatus } from '../types/tableReservation.ts';
+import { getTenantItem, setTenantItem } from './tenantStorage.ts';
 
-const TABLE = 'pos_table_reservations';
 const CACHE_KEY = 'table_reservations';
 const OUTBOX_KEY = 'table_reservations_outbox';
 const ACTIVE_STATUSES: TableReservationStatus[] = ['CONFIRMED', 'ARRIVED', 'SEATED'];
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-type OutboxOperation =
-  | { id: string; kind: 'upsert'; record: TableReservation }
-  | { id: string; kind: 'delete' };
+type OutboxOperation = { id: string; kind: 'create'; record: TableReservation; deleteAfterCreate?: boolean } | { id: string; kind: 'update'; record: TableReservation } | { id: string; kind: 'delete' };
+type ApiResult = { ok: boolean; status: number; body: any };
+export type ReservationSyncFailure = 'offline' | 'unauthorized' | 'forbidden' | 'collision' | 'client-error' | 'server-error';
 
-interface ReservationRow {
-  id: string;
-  tenant_id: string;
-  table_id: string;
-  table_name: string;
-  zone: string;
-  customer_name: string;
-  customer_phone: string;
-  customer_email: string | null;
-  reserved_at: string;
-  duration_minutes: number;
-  party_size: number;
-  status: TableReservationStatus;
-  notes: string;
-  arrived_at: string | null;
-  seated_at: string | null;
-  created_at: string;
-  updated_at: string;
+const tenantLocks = new Map<string, Promise<unknown>>();
+
+export function isUuid(value: string | null | undefined): value is string { return Boolean(value && UUID_PATTERN.test(value)); }
+function makeUuid(): string { if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID(); return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => { const r = Math.floor(Math.random() * 16); return (c === 'x' ? r : (r & 3) | 8).toString(16); }); }
+function nowIso(): string { return new Date().toISOString(); }
+function readCache(tenantId: string): TableReservation[] { const value = getTenantItem<TableReservation[]>(CACHE_KEY, tenantId); return Array.isArray(value) ? value : []; }
+function readOutbox(tenantId: string): OutboxOperation[] { const value = getTenantItem<OutboxOperation[]>(OUTBOX_KEY, tenantId); return Array.isArray(value) ? value : []; }
+function writeCache(tenantId: string, value: TableReservation[]): void { setTenantItem(CACHE_KEY, value, tenantId); }
+function writeOutbox(tenantId: string, value: OutboxOperation[]): void { setTenantItem(OUTBOX_KEY, value, tenantId); }
+function rowToReservation(row: any): TableReservation { return { id: String(row.id), tenantId: String(row.tenant_id), tableId: String(row.table_id), tableName: String(row.table_name || ''), zone: String(row.zone || ''), customerName: String(row.customer_name || ''), customerPhone: String(row.customer_phone || ''), customerEmail: row.customer_email || undefined, reservedAt: String(row.reserved_at), durationMinutes: Number(row.duration_minutes), partySize: Number(row.party_size), status: row.status as TableReservationStatus, notes: String(row.notes || ''), arrivedAt: row.arrived_at || null, seatedAt: row.seated_at || null, createdAt: String(row.created_at), updatedAt: String(row.updated_at) }; }
+function reservationToBody(record: TableReservation): Record<string, unknown> { return { id: record.id, tableId: record.tableId, tableName: record.tableName, zone: record.zone, customerName: record.customerName, customerPhone: record.customerPhone, customerEmail: record.customerEmail || null, reservedAt: record.reservedAt, durationMinutes: record.durationMinutes, partySize: record.partySize, status: record.status, notes: record.notes, arrivedAt: record.arrivedAt || null, seatedAt: record.seatedAt || null }; }
+function overlayPending(canonical: TableReservation[], operations: OutboxOperation[]): TableReservation[] { const byId = new Map(canonical.map(item => [item.id, item])); operations.forEach(operation => operation.kind === 'delete' || (operation.kind === 'create' && operation.deleteAfterCreate) ? byId.delete(operation.id) : byId.set(operation.id, operation.record)); return [...byId.values()].sort((a, b) => a.reservedAt.localeCompare(b.reservedAt)); }
+
+/** Compose with the existing operation instead of replacing a create with an invalid PUT. */
+function enqueue(tenantId: string, operation: OutboxOperation): OutboxOperation | null {
+  const pending = readOutbox(tenantId);
+  const previous = pending.find(item => item.id === operation.id);
+  const rest = pending.filter(item => item.id !== operation.id);
+  let composed: OutboxOperation | null = operation;
+  if (previous?.kind === 'create' && operation.kind === 'update') composed = { kind: 'create', id: operation.id, record: operation.record };
+  if (previous?.kind === 'create' && operation.kind === 'delete') composed = { ...previous, deleteAfterCreate: true };
+  if (previous?.kind === 'update' && operation.kind === 'update') composed = operation;
+  if (previous?.kind === 'update' && operation.kind === 'delete') composed = operation;
+  writeOutbox(tenantId, composed ? [...rest, composed] : rest);
+  return composed;
 }
-
-export function isUuid(value: string | null | undefined): value is string {
-  return Boolean(value && UUID_PATTERN.test(value));
+function dequeue(tenantId: string, id: string, expected?: OutboxOperation): void {
+  writeOutbox(tenantId, readOutbox(tenantId).filter(item => item.id !== id || (expected && !sameOperation(item, expected))));
 }
+function sameOperation(a: OutboxOperation, b: OutboxOperation): boolean { return a.kind === b.kind && a.id === b.id && (a.kind === 'delete' || b.kind === 'delete' || (a.record.updatedAt === b.record.updatedAt && (a.kind !== 'create' || b.kind !== 'create' || a.deleteAfterCreate === b.deleteAfterCreate))); }
+function token(): string | null { return typeof localStorage === 'undefined' ? null : localStorage.getItem('saborai_token'); }
 
-function makeUuid(): string {
-  if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
-  // UUID v4 fallback for older browsers and embedded POS devices.
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, character => {
-    const random = Math.floor(Math.random() * 16);
-    return (character === 'x' ? random : (random & 0x3) | 0x8).toString(16);
-  });
+class ReservationApiError extends Error { public status: number; constructor(status: number, message: string) { super(message); this.status = status; } }
+export function classifyReservationSyncFailure(status: number): ReservationSyncFailure {
+  if (status === 0) return 'offline';
+  if (status === 401) return 'unauthorized';
+  if (status === 403) return 'forbidden';
+  if (status === 409) return 'collision';
+  if (status >= 400 && status < 500) return 'client-error';
+  return 'server-error';
 }
-
-function nowIso(): string {
-  return new Date().toISOString();
-}
-
-function readCache(tenantId: string): TableReservation[] {
-  const value = getTenantItem<TableReservation[]>(CACHE_KEY, tenantId);
-  return Array.isArray(value) ? value : [];
-}
-
-function readOutbox(tenantId: string): OutboxOperation[] {
-  const value = getTenantItem<OutboxOperation[]>(OUTBOX_KEY, tenantId);
-  return Array.isArray(value) ? value : [];
-}
-
-function writeCache(tenantId: string, reservations: TableReservation[]): void {
-  setTenantItem(CACHE_KEY, reservations, tenantId);
-}
-
-function writeOutbox(tenantId: string, operations: OutboxOperation[]): void {
-  setTenantItem(OUTBOX_KEY, operations, tenantId);
-}
-
-function toRow(reservation: TableReservation): ReservationRow {
-  return {
-    id: reservation.id,
-    tenant_id: reservation.tenantId,
-    table_id: reservation.tableId,
-    table_name: reservation.tableName,
-    zone: reservation.zone,
-    customer_name: reservation.customerName,
-    customer_phone: reservation.customerPhone,
-    customer_email: reservation.customerEmail || null,
-    reserved_at: reservation.reservedAt,
-    duration_minutes: reservation.durationMinutes,
-    party_size: reservation.partySize,
-    status: reservation.status,
-    notes: reservation.notes,
-    arrived_at: reservation.arrivedAt || null,
-    seated_at: reservation.seatedAt || null,
-    created_at: reservation.createdAt,
-    updated_at: reservation.updatedAt
-  };
-}
-
-function fromRow(row: ReservationRow): TableReservation {
-  return {
-    id: row.id,
-    tenantId: row.tenant_id,
-    tableId: row.table_id,
-    tableName: row.table_name,
-    zone: row.zone || '',
-    customerName: row.customer_name,
-    customerPhone: row.customer_phone,
-    customerEmail: row.customer_email || undefined,
-    reservedAt: row.reserved_at,
-    durationMinutes: row.duration_minutes,
-    partySize: row.party_size,
-    status: row.status,
-    notes: row.notes || '',
-    arrivedAt: row.arrived_at,
-    seatedAt: row.seated_at,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at
-  };
-}
-
-function overlayPending(
-  canonical: TableReservation[],
-  operations: OutboxOperation[]
-): TableReservation[] {
-  const byId = new Map(canonical.map(item => [item.id, item]));
-  operations.forEach(operation => {
-    if (operation.kind === 'delete') byId.delete(operation.id);
-    else byId.set(operation.id, operation.record);
-  });
-  return [...byId.values()].sort((a, b) => a.reservedAt.localeCompare(b.reservedAt));
-}
-
-function enqueue(tenantId: string, operation: OutboxOperation): void {
-  const operations = readOutbox(tenantId).filter(item => item.id !== operation.id);
-  operations.push(operation);
-  writeOutbox(tenantId, operations);
-}
-
-function updateQueued(tenantId: string, operationId: string): void {
-  writeOutbox(tenantId, readOutbox(tenantId).filter(item => item.id !== operationId));
-}
-
-function canUseDatabase(tenantId: string): boolean {
-  return Boolean(supabaseClient && isUuid(tenantId));
-}
-
-async function pushOperation(tenantId: string, operation: OutboxOperation): Promise<boolean> {
-  if (!supabaseClient || !isUuid(tenantId)) return false;
+async function request(method: string, tenantId: string, body?: Record<string, unknown>, id?: string): Promise<ApiResult> {
+  const authToken = token();
+  if (!authToken) return { ok: false, status: 0, body: null };
   try {
-    const result = operation.kind === 'delete'
-      ? await supabaseClient.from(TABLE).delete().eq('tenant_id', tenantId).eq('id', operation.id)
-      : await supabaseClient.from(TABLE).upsert(toRow(operation.record), { onConflict: 'id' });
-    if (result.error) return false;
-    updateQueued(tenantId, operation.id);
-    return true;
-  } catch {
-    return false;
-  }
+    const response = await fetch(`/api/table-reservations${id ? `?id=${encodeURIComponent(id)}` : ''}`, { method, headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` }, body: method === 'GET' || method === 'DELETE' ? undefined : JSON.stringify({ ...body, tenantId }) });
+    const parsed = await response.json().catch(() => null);
+    return { ok: response.ok, status: response.status, body: parsed };
+  } catch { return { ok: false, status: 0, body: null }; }
 }
+function throwIfClientError(result: ApiResult): void { if (result.status >= 400 && result.status < 500) throw new ReservationApiError(result.status, result.body?.error || 'La operación de reserva fue rechazada.'); }
 
-async function syncPending(tenantId: string): Promise<void> {
-  if (!canUseDatabase(tenantId)) return;
-  // Keep order: a later update/delete for an ID supersedes earlier queued writes.
-  for (const operation of readOutbox(tenantId)) {
-    const succeeded = await pushOperation(tenantId, operation);
-    if (!succeeded) break;
+async function pushOperation(tenantId: string, operation: OutboxOperation): Promise<TableReservation | null> {
+  const body = operation.kind === 'delete' ? undefined : reservationToBody(operation.record);
+  let result = operation.kind === 'delete'
+    ? await request('DELETE', tenantId, undefined, operation.id)
+    : await request(operation.kind === 'create' ? 'POST' : 'PUT', tenantId, body, operation.kind === 'create' ? undefined : operation.id);
+  if (operation.kind === 'create' && result.status === 409 && result.body?.code === 'IDEMPOTENCY_CONFLICT') {
+    result = await request('PUT', tenantId, body, operation.id);
   }
-}
-
-async function fetchCanonical(tenantId: string): Promise<TableReservation[] | null> {
-  if (!supabaseClient || !isUuid(tenantId)) return null;
-  try {
-    const { data, error } = await supabaseClient
-      .from(TABLE)
-      .select('*')
-      .eq('tenant_id', tenantId)
-      .order('reserved_at', { ascending: true });
-    if (error || !data) return null;
-    return (data as unknown as ReservationRow[]).map(fromRow);
-  } catch {
+  throwIfClientError(result);
+  if (!result.ok) return null;
+  if (operation.kind === 'create' && operation.deleteAfterCreate) {
+    const deleteOperation: OutboxOperation = { id: operation.id, kind: 'delete' };
+    writeOutbox(tenantId, readOutbox(tenantId).map(item => item.id === operation.id ? deleteOperation : item));
+    const deleteResult = await request('DELETE', tenantId, undefined, operation.id);
+    throwIfClientError(deleteResult);
+    if (!deleteResult.ok) return null;
+    dequeue(tenantId, operation.id, deleteOperation);
     return null;
   }
+  dequeue(tenantId, operation.id, operation);
+  return operation.kind === 'delete' ? null : rowToReservation(result.body.reservation);
 }
-
-function applyMutationToCache(tenantId: string, reservation: TableReservation): void {
-  const cache = readCache(tenantId).filter(item => item.id !== reservation.id);
-  cache.push(reservation);
-  writeCache(tenantId, cache);
-}
-
-export async function loadTableReservations(tenantId: string): Promise<TableReservation[]> {
-  try {
-    await syncPending(tenantId);
-    const canonical = await fetchCanonical(tenantId);
-    if (canonical) {
-      const merged = overlayPending(canonical, readOutbox(tenantId));
-      writeCache(tenantId, merged);
-      return merged;
-    }
-    return overlayPending(readCache(tenantId), readOutbox(tenantId));
-  } catch {
-    return overlayPending(readCache(tenantId), readOutbox(tenantId));
+async function syncPendingUnlocked(tenantId: string): Promise<void> {
+  for (const operation of readOutbox(tenantId)) {
+    try { await pushOperation(tenantId, operation); } catch { break; }
+    if (readOutbox(tenantId).some(item => item.id === operation.id)) break;
   }
 }
-
-export async function createTableReservation(
-  tenantId: string,
-  input: TableReservationInput
-): Promise<TableReservation> {
-  const timestamp = nowIso();
-  const reservation: TableReservation = {
-    ...input,
-    id: makeUuid(),
-    tenantId,
-    customerEmail: input.customerEmail?.trim() || undefined,
-    status: input.status || 'CONFIRMED',
-    notes: input.notes || '',
-    arrivedAt: input.arrivedAt || null,
-    seatedAt: input.seatedAt || null,
-    createdAt: timestamp,
-    updatedAt: timestamp
-  };
-  applyMutationToCache(tenantId, reservation);
-  enqueue(tenantId, { id: reservation.id, kind: 'upsert', record: reservation });
-  if (await pushOperation(tenantId, { id: reservation.id, kind: 'upsert', record: reservation })) {
-    const canonical = await fetchCanonical(tenantId);
-    if (canonical) writeCache(tenantId, overlayPending(canonical, readOutbox(tenantId)));
-  }
-  return reservation;
+function withTenantLock<T>(tenantId: string, task: () => Promise<T>): Promise<T> {
+  const prior = tenantLocks.get(tenantId) || Promise.resolve();
+  const current = prior.catch(() => undefined).then(task);
+  tenantLocks.set(tenantId, current);
+  return current.finally(() => { if (tenantLocks.get(tenantId) === current) tenantLocks.delete(tenantId); });
 }
 
-export async function updateTableReservation(
-  tenantId: string,
-  reservation: TableReservation
-): Promise<TableReservation> {
-  const updated = { ...reservation, tenantId, updatedAt: nowIso() };
-  applyMutationToCache(tenantId, updated);
-  enqueue(tenantId, { id: updated.id, kind: 'upsert', record: updated });
-  if (await pushOperation(tenantId, { id: updated.id, kind: 'upsert', record: updated })) {
-    const canonical = await fetchCanonical(tenantId);
-    if (canonical) writeCache(tenantId, overlayPending(canonical, readOutbox(tenantId)));
-  }
-  return updated;
-}
-
-export async function deleteTableReservation(tenantId: string, reservationId: string): Promise<void> {
-  writeCache(tenantId, readCache(tenantId).filter(item => item.id !== reservationId));
-  enqueue(tenantId, { id: reservationId, kind: 'delete' });
-  await pushOperation(tenantId, { id: reservationId, kind: 'delete' });
-}
-
-export async function syncPendingTableReservations(tenantId: string): Promise<void> {
-  await syncPending(tenantId);
-}
-
-export function hasPendingTableReservationSync(tenantId: string): boolean {
-  return readOutbox(tenantId).length > 0;
-}
-
-export function subscribeToTableReservations(
-  tenantId: string,
-  onChange: () => void
-): () => void {
-  if (!supabaseClient || !isUuid(tenantId)) return () => undefined;
-  let channel: RealtimeChannel | null = null;
-  try {
-    channel = supabaseClient
-      .channel(`table-reservations:${tenantId}`)
-      .on('postgres_changes', {
-        event: '*',
-        schema: 'public',
-        table: TABLE,
-        filter: `tenant_id=eq.${tenantId}`
-      }, () => {
-        void loadTableReservations(tenantId).then(() => onChange()).catch(() => onChange());
-      })
-      .subscribe();
-  } catch {
-    return () => undefined;
-  }
-  return () => {
-    if (channel && supabaseClient) {
-      try { void supabaseClient.removeChannel(channel); } catch {}
-    }
-  };
-}
-
-export const tableReservationService = {
-  load: loadTableReservations,
-  create: createTableReservation,
-  update: updateTableReservation,
-  delete: deleteTableReservation,
-  syncPending: syncPendingTableReservations,
-  hasPendingSync: hasPendingTableReservationSync,
-  subscribe: subscribeToTableReservations,
-  isUuid
-};
-
+export function loadTableReservations(tenantId: string): Promise<TableReservation[]> { return withTenantLock(tenantId, async () => { await syncPendingUnlocked(tenantId); const result = await request('GET', tenantId); if (result.ok && Array.isArray(result.body?.reservations)) { const canonical = result.body.reservations.map(rowToReservation); const merged = overlayPending(canonical, readOutbox(tenantId)); writeCache(tenantId, merged); return merged; } return overlayPending(readCache(tenantId), readOutbox(tenantId)); }); }
+export function createTableReservation(tenantId: string, input: TableReservationInput): Promise<TableReservation> { return withTenantLock(tenantId, async () => { const timestamp = nowIso(); const reservation: TableReservation = { ...input, id: makeUuid(), tenantId, customerEmail: input.customerEmail?.trim() || undefined, status: input.status || 'CONFIRMED', notes: input.notes || '', arrivedAt: input.arrivedAt || null, seatedAt: input.seatedAt || null, createdAt: timestamp, updatedAt: timestamp }; const operation: OutboxOperation = { id: reservation.id, kind: 'create', record: reservation }; applyMutationToCache(tenantId, reservation); enqueue(tenantId, operation); const synced = await pushOperation(tenantId, operation); if (synced) { applyMutationToCache(tenantId, synced); return synced; } return reservation; }); }
+export function updateTableReservation(tenantId: string, reservation: TableReservation): Promise<TableReservation> { return withTenantLock(tenantId, async () => { const updated = { ...reservation, tenantId, updatedAt: nowIso() }; const operation: OutboxOperation = { id: updated.id, kind: 'update', record: updated }; applyMutationToCache(tenantId, updated); const queued = enqueue(tenantId, operation); const synced = queued ? await pushOperation(tenantId, queued) : null; if (synced) { applyMutationToCache(tenantId, synced); return synced; } return updated; }); }
+export function deleteTableReservation(tenantId: string, reservationId: string): Promise<void> { return withTenantLock(tenantId, async () => { const previous = readCache(tenantId); writeCache(tenantId, previous.filter(item => item.id !== reservationId)); const operation: OutboxOperation = { id: reservationId, kind: 'delete' }; const queued = enqueue(tenantId, operation); if (!queued) return; await pushOperation(tenantId, queued); }); }
+export function syncPendingTableReservations(tenantId: string): Promise<void> { return withTenantLock(tenantId, () => syncPendingUnlocked(tenantId)); }
+export function hasPendingTableReservationSync(tenantId: string): boolean { return readOutbox(tenantId).length > 0; }
+export function subscribeToTableReservations(_tenantId: string, onChange: () => void): () => void { if (!token()) return () => undefined; const timer = window.setInterval(onChange, 30000); return () => window.clearInterval(timer); }
+function applyMutationToCache(tenantId: string, reservation: TableReservation): void { writeCache(tenantId, [...readCache(tenantId).filter(item => item.id !== reservation.id), reservation]); }
+export const tableReservationService = { load: loadTableReservations, create: createTableReservation, update: updateTableReservation, delete: deleteTableReservation, syncPending: syncPendingTableReservations, hasPendingSync: hasPendingTableReservationSync, subscribe: subscribeToTableReservations, isUuid };
 export { ACTIVE_STATUSES };

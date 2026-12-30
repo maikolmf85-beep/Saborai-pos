@@ -200,7 +200,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(503).json({ error: 'No se pudo sincronizar el padrón de empleados.' });
       }
       const currentHashes = new Map((existingResult.data || []).map((row: any) => [row.external_id, row.pin_hash]));
-      if (employees.some(employee => !employee.pin && !currentHashes.has(employee.externalId))) {
+      if (employees.some(employee => {
+        const currentHash = currentHashes.get(employee.externalId);
+        const hasUsableHash = typeof currentHash === 'string' && currentHash.trim().length > 0;
+        return !employee.pin && !hasUsableHash;
+      })) {
         return res.status(400).json({ error: 'Cada nuevo colaborador debe tener un PIN de cuatro dígitos.' });
       }
 
@@ -232,7 +236,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           .from('pos_employees')
           .upsert(rows, { onConflict: 'tenant_id,external_id' });
         if (error) {
-          console.error('[Auth] No se pudo guardar el padrón de empleados.');
+          const code = typeof error.code === 'string' && (/^[0-9A-Z]{5}$/i.test(error.code) || /^PGRST\d{3}$/i.test(error.code))
+            ? error.code
+            : '';
+          console.error(`[Auth] No se pudo guardar el padrón de empleados.${code ? ` Código: ${code}` : ''}`);
           return res.status(503).json({ error: 'No se pudo sincronizar el padrón de empleados.' });
         }
       }

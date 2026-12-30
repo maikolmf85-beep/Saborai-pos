@@ -156,15 +156,15 @@ export const TableReservationsModal: React.FC<TableReservationsModalProps> = ({
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [confirmCapacity, setConfirmCapacity] = useState(false);
 
-  const refresh = useCallback(async () => {
-    setIsLoading(true);
+  const refresh = useCallback(async (silent = false) => {
+    if (!silent) setIsLoading(true);
     try {
       const result = await loadTableReservations(tenant.id);
       setReservations(result);
     } catch {
       setMessage('No fue posible actualizar la agenda. Se muestran los datos guardados en este dispositivo.');
     } finally {
-      setIsLoading(false);
+      if (!silent) setIsLoading(false);
     }
   }, [tenant.id]);
 
@@ -180,7 +180,7 @@ export const TableReservationsModal: React.FC<TableReservationsModalProps> = ({
       setMessage('No fue posible actualizar la agenda. Se muestran los datos guardados en este dispositivo.');
       setIsLoading(false);
     });
-    const unsubscribe = subscribeToTableReservations(tenant.id, () => { void refresh(); });
+    const unsubscribe = subscribeToTableReservations(tenant.id, () => { void refresh(true); });
     const handleOnline = () => {
       setIsOnline(true);
       void refresh();
