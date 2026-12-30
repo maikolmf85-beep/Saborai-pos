@@ -223,7 +223,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             email: employee.email,
             phone: employee.phone,
             role: employee.role,
-            is_active: employee.active,
             pin_hash: pinHash,
             updated_at: new Date().toISOString()
           };

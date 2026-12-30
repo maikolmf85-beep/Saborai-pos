@@ -12,7 +12,9 @@ const state = {
   user: { id: 'owner-1', email: 'owner@example.test', role: 'ADMIN', active: true },
   tenant: { id: 'tenant-1' },
   existing: [],
+  tableRows: new Map(),
   upserted: [],
+  upsertOptions: null,
   upsertError: null
 };
 
@@ -34,18 +36,54 @@ const fakeSupabase = {
     if (table === 'pos_employees') {
       return {
         select: () => query({ data: state.existing, error: null }),
-        upsert(rows) {
+        upsert(rows, options) {
           state.upserted.push(...rows);
+          state.upsertOptions = options;
+          if (state.upsertError) {
+            return Promise.resolve({ data: null, error: state.upsertError });
+          }
+          for (const row of rows) {
+            const key = `${row.tenant_id}:${row.external_id}`;
+            const previous = state.tableRows.get(key);
+            if (!previous) {
+              if (Object.prototype.hasOwnProperty.call(row, 'is_active') && row.is_active !== true) {
+                return Promise.resolve({
+                  data: null,
+                  error: { code: '42501', message: 'EMPLOYEE_STATUS_CHANGE_REQUIRES_LIFECYCLE_RPC' }
+                });
+              }
+              state.tableRows.set(key, {
+                ...row,
+                is_active: Object.prototype.hasOwnProperty.call(row, 'is_active') ? row.is_active : true
+              });
+            } else {
+              if (Object.prototype.hasOwnProperty.call(row, 'is_active') && row.is_active !== previous.is_active) {
+                return Promise.resolve({
+                  data: null,
+                  error: { code: '42501', message: 'EMPLOYEE_STATUS_CHANGE_REQUIRES_LIFECYCLE_RPC' }
+                });
+              }
+              state.tableRows.set(key, {
+                ...previous,
+                ...row,
+                is_active: Object.prototype.hasOwnProperty.call(row, 'is_active') ? row.is_active : previous.is_active
+              });
+            }
+          }
           return Promise.resolve({ data: null, error: state.upsertError });
         }
       };
     }
     throw new Error(`Unexpected table: ${table}`);
+  },
+  rpc(fn) {
+    throw new Error(`Unexpected rpc: ${fn}`);
   }
 };
 
 const { supabaseAdmin } = await import('../api/_utils/supabase.ts');
 supabaseAdmin.from = fakeSupabase.from;
+supabaseAdmin.rpc = fakeSupabase.rpc;
 
 const { default: handler } = await import('../api/auth.ts?employee-roster-handler-test');
 
@@ -76,7 +114,19 @@ function response() {
 
 function reset(existing = [], upsertError = null) {
   state.existing = existing;
+  state.tableRows = new Map(
+    existing.map(row => [
+      `${row.tenant_id || state.tenant.id}:${row.external_id}`,
+      {
+        tenant_id: row.tenant_id || state.tenant.id,
+        external_id: row.external_id,
+        pin_hash: row.pin_hash,
+        is_active: row.is_active ?? true
+      }
+    ])
+  );
   state.upserted = [];
+  state.upsertOptions = null;
   state.upsertError = upsertError;
 }
 
@@ -129,4 +179,88 @@ test('el catch de upsert solo registra un código permitido y no filtra datos de
   const output = logs.join('\n');
   assert.match(output, /PGRST123/);
   assert.doesNotMatch(output, /SECRET_MESSAGE|rows=private|token=jwt-secret|details=private/);
+});
+
+test('alta de colaborador nuevo omite is_active del upsert y deja el default true a PostgreSQL', async () => {
+  reset([]);
+  const res = response();
+  await handler(
+    request({
+      employees: [{
+        id: 'staff-new',
+        name: 'Carlos Mora',
+        email: 'carlos@example.cr',
+        phone: '+506 8888-1111',
+        role: 'SALONERO',
+        pin: '4821',
+        active: false
+      }]
+    }),
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(res.body, { success: true, synced: 1 });
+  assert.deepEqual(state.upsertOptions, { onConflict: 'tenant_id,external_id' });
+  assert.equal(state.upserted.length, 1);
+  assert.equal('is_active' in state.upserted[0], false);
+  assert.equal(state.upserted[0].external_id, 'staff-new');
+  assert.equal(state.upserted[0].name, 'Carlos Mora');
+  assert.equal(state.upserted[0].role, 'SALONERO');
+  assert.equal(typeof state.upserted[0].pin_hash, 'string');
+  assert.equal(state.tableRows.get('tenant-1:staff-new')?.is_active, true);
+});
+
+test('actualización de perfil y PIN de colaborador activo omite is_active y no desactiva la fila', async () => {
+  const existingHash = '$2b$04$012345678901234567890uJ5wZ5wZ5wZ5wZ5wZ5wZ5wZ5wZ5wZ5wZ5';
+  reset([{ external_id: 'staff-active', pin_hash: existingHash, is_active: true }]);
+  const res = response();
+  await handler(
+    request({
+      employees: [{
+        id: 'staff-active',
+        name: 'Ana Actualizada',
+        email: 'ana.nueva@example.cr',
+        phone: '+506 7000-2222',
+        role: 'SALONERO_CAJA',
+        pin: '9042',
+        active: false
+      }]
+    }),
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(state.upserted.length, 1);
+  assert.equal('is_active' in state.upserted[0], false);
+  assert.equal(state.upserted[0].name, 'Ana Actualizada');
+  assert.equal(state.upserted[0].role, 'SALONERO_CAJA');
+  assert.notEqual(state.upserted[0].pin_hash, existingHash);
+  assert.equal(state.tableRows.get('tenant-1:staff-active')?.is_active, true);
+});
+
+test('actualización de perfil de colaborador inactivo omite is_active y preserva el estado inactivo', async () => {
+  const existingHash = '$2b$04$012345678901234567890uJ5wZ5wZ5wZ5wZ5wZ5wZ5wZ5wZ5wZ5wZ5';
+  reset([{ external_id: 'staff-inactive', pin_hash: existingHash, is_active: false }]);
+  const res = response();
+  await handler(
+    request({
+      employees: [{
+        id: 'staff-inactive',
+        name: 'Luis Inactivo',
+        email: 'luis@example.cr',
+        phone: '+506 6000-3333',
+        role: 'CAJERO',
+        active: true
+      }]
+    }),
+    res
+  );
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(state.upserted.length, 1);
+  assert.equal('is_active' in state.upserted[0], false);
+  assert.equal(state.upserted[0].pin_hash, existingHash);
+  assert.equal(state.upserted[0].name, 'Luis Inactivo');
+  assert.equal(state.tableRows.get('tenant-1:staff-inactive')?.is_active, false);
 });
