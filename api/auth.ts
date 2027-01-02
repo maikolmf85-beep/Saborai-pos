@@ -6,6 +6,13 @@ import { Resend } from 'resend';
 import { supabaseAdmin as supabase, supabaseAuth } from './_utils/supabase.js';
 import { allowedOriginForRedirect, checkRateLimit, getJwtSecret, handleOptions, requireAuth, requireRole, setCorsHeaders } from './_utils/security.js';
 import { buildEmployeeTokenClaims, isEmployeeRole, normalizeEmployeeRoster } from './_utils/employeeSession.js';
+import {
+  EmployeeLifecycleValidationError,
+  extractSafePgErrorCode,
+  mapEmployeeDeactivateRpcError,
+  normalizeEmployeeDeactivateRequest,
+  sanitizeEmployeeDeactivateResult
+} from './_utils/employeeLifecycle.js';
 import { processTilopaySubscription } from './_utils/tilopayClient.js';
 import { consumeTilopaySignupHandoff, getTilopaySignupHandoff } from './_utils/tilopaySignupHandoff.js';
 import { consumePasswordResetToken, createPasswordResetToken } from './_utils/passwordReset.js';
@@ -200,7 +207,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(503).json({ error: 'No se pudo sincronizar el padrón de empleados.' });
       }
       const currentHashes = new Map((existingResult.data || []).map((row: any) => [row.external_id, row.pin_hash]));
-      if (employees.some(employee => !employee.pin && !currentHashes.has(employee.externalId))) {
+      if (employees.some(employee => {
+        const currentHash = currentHashes.get(employee.externalId);
+        const hasUsableHash = typeof currentHash === 'string' && currentHash.trim().length > 0;
+        return !employee.pin && !hasUsableHash;
+      })) {
         return res.status(400).json({ error: 'Cada nuevo colaborador debe tener un PIN de cuatro dígitos.' });
       }
 
@@ -219,7 +230,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             email: employee.email,
             phone: employee.phone,
             role: employee.role,
-            is_active: employee.active,
             pin_hash: pinHash,
             updated_at: new Date().toISOString()
           };
@@ -232,11 +242,73 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           .from('pos_employees')
           .upsert(rows, { onConflict: 'tenant_id,external_id' });
         if (error) {
-          console.error('[Auth] No se pudo guardar el padrón de empleados.');
+          const code = extractSafePgErrorCode(error);
+          console.error(`[Auth] No se pudo guardar el padrón de empleados.${code ? ` Código: ${code}` : ''}`);
           return res.status(503).json({ error: 'No se pudo sincronizar el padrón de empleados.' });
         }
       }
       return res.status(200).json({ success: true, synced: rows.length });
+    }
+
+    if (rawAction === 'employee-deactivate') {
+      if (req.method !== 'POST') return res.status(405).json({ error: 'Method Not Allowed' });
+      const auth = await requireAuth(req, res);
+      if (!auth) return;
+      if (!requireRole(auth, res, ['ADMIN'])) return;
+      if (!auth.tenantId) {
+        return res.status(403).json({
+          error: 'La sesión no tiene un tenant asociado.',
+          code: 'TENANT_SCOPE_REQUIRED'
+        });
+      }
+
+      const rateLimit = checkRateLimit(`employee-deactivate:${auth.tenantId}:${auth.userId}`, 30, 60000);
+      if (!rateLimit.allowed) {
+        return res.status(429).json({
+          error: 'Demasiadas solicitudes de baja de colaboradores. Intenta de nuevo en un minuto.'
+        });
+      }
+
+      let input;
+      try {
+        input = normalizeEmployeeDeactivateRequest(req.body);
+      } catch (error: unknown) {
+        if (error instanceof EmployeeLifecycleValidationError) {
+          return res.status(400).json({ error: error.message, code: error.code });
+        }
+        return res.status(400).json({
+          error: 'La solicitud de baja del colaborador no es válida.',
+          code: 'INVALID_EMPLOYEE_REMOVAL_REQUEST'
+        });
+      }
+
+      const { data, error } = await supabase.rpc('pos_deactivate_employee', {
+        p_tenant_id: auth.tenantId,
+        p_employee_external_id: input.employeeId,
+        p_actor_user_id: auth.userId,
+        p_actor_employee_id: auth.employeeId ?? null,
+        p_reason: input.reason,
+        p_request_id: input.requestId
+      });
+
+      if (error) {
+        const mapped = mapEmployeeDeactivateRpcError(error);
+        if (mapped.status >= 500) {
+          console.error(`[Auth] No se pudo desactivar el colaborador.${mapped.logCode ? ` Código: ${mapped.logCode}` : ''}`);
+        }
+        return res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
+      }
+
+      const sanitized = sanitizeEmployeeDeactivateResult(data, input.employeeId);
+      if (!sanitized) {
+        console.error('[Auth] Respuesta inesperada al desactivar el colaborador.');
+        return res.status(503).json({
+          error: 'No se pudo desactivar el colaborador.',
+          code: 'EMPLOYEE_DEACTIVATION_UNAVAILABLE'
+        });
+      }
+
+      return res.status(200).json(sanitized);
     }
 
     if (rawAction === 'employee-session') {
