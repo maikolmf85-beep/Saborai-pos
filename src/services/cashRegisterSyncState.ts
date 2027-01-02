@@ -24,16 +24,19 @@ export function mergePendingLocalShifts(
   cloudHistory: CashShift[],
   localActive: Record<string, CashShift>,
   localHistory: CashShift[],
-  hasPendingSync: boolean
+  hasPendingSync: boolean,
+  conflictedLocalRegisterIds: readonly string[] = []
 ): { active: Record<string, CashShift>; history: CashShift[] } {
   if (!hasPendingSync) return { active: cloudActive, history: cloudHistory };
 
+  const conflictedRegisters = new Set(conflictedLocalRegisterIds);
   const cloudIds = new Set([
     ...Object.values(cloudActive).map(shift => shift.id),
     ...cloudHistory.map(shift => shift.id)
   ]);
   const active = { ...cloudActive };
   Object.entries(localActive).forEach(([registerId, shift]) => {
+    if (conflictedRegisters.has(registerId) || conflictedRegisters.has(shift.cashRegisterId)) return;
     if (!cloudIds.has(shift.id) && !active[registerId]) active[registerId] = shift;
   });
   const history = [...cloudHistory];

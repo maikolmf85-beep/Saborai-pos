@@ -82,6 +82,7 @@ export interface CashControlMigrationResult {
   assignedTerminal: boolean;
   skippedExisting: number;
   conflicts: string[];
+  conflictedOpenShiftRegisterIds: string[];
   migrationMarker: string;
 }
 
@@ -331,6 +332,7 @@ class CashControlCloudService {
     const cloud = await this.getCloudSnapshot(tenantId);
     const importedRegisterIds = new Map<string, CloudRegister>();
     const conflicts: string[] = [];
+    const conflictedOpenShiftRegisterIds: string[] = [];
     let importedRegisters = 0;
     let skippedExisting = 0;
 
@@ -393,6 +395,10 @@ class CashControlCloudService {
       }
       if (status === 'OPEN' && cloud.shifts.some(remote => remote.cash_register_id === register.id && remote.status === 'OPEN')) {
         conflicts.push(`Se omitió el turno abierto ${shift.shiftNumber}: la caja "${register.name}" ya tiene un turno abierto en Supabase.`);
+        const localRegisterId = shift.cashRegisterId || '';
+        if (localRegisterId && !conflictedOpenShiftRegisterIds.includes(localRegisterId)) {
+          conflictedOpenShiftRegisterIds.push(localRegisterId);
+        }
         continue;
       }
 
@@ -423,8 +429,17 @@ class CashControlCloudService {
         legacy_id: shift.id,
         source_device_key: deviceKey
       }).select('id').single();
-      if (result.error) conflicts.push(`No se pudo importar el turno ${shift.shiftNumber}: ${result.error.message}`);
-      else importedShifts += 1;
+      if (result.error) {
+        conflicts.push(`No se pudo importar el turno ${shift.shiftNumber}: ${result.error.message}`);
+        // Una violación única al abrir significa que otro dispositivo ganó la
+        // apertura. Errores transitorios o permisos no autorizan descartar el turno local.
+        if (status === 'OPEN' && result.error.code === '23505') {
+          const localRegisterId = shift.cashRegisterId || '';
+          if (localRegisterId && !conflictedOpenShiftRegisterIds.includes(localRegisterId)) {
+            conflictedOpenShiftRegisterIds.push(localRegisterId);
+          }
+        }
+      } else importedShifts += 1;
     }
 
     const currentLocalId = getTenantItem<string>('current_terminal_id', tenantId);
@@ -446,7 +461,15 @@ class CashControlCloudService {
 
     const marker = new Date().toISOString();
     this.setMigrationMarker(tenantId, marker);
-    return { importedRegisters, importedShifts, assignedTerminal, skippedExisting, conflicts, migrationMarker: marker };
+    return {
+      importedRegisters,
+      importedShifts,
+      assignedTerminal,
+      skippedExisting,
+      conflicts,
+      conflictedOpenShiftRegisterIds,
+      migrationMarker: marker
+    };
   }
 
   private async resolveBranch(tenantId: string, branchCode: string, branches: CloudBranch[]): Promise<CloudBranch> {

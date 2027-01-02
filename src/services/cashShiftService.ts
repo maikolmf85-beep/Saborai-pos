@@ -543,7 +543,7 @@ export class CashShiftService {
       // Si PostgreSQL rechazó una operación por concurrencia (por ejemplo, dos
       // dispositivos abriendo la misma caja), el estado confirmado prevalece.
       if (contextRevisionAtStart === this.tenantContextRevision && tenantAtStart === this.tenantId && result.conflicts.length > 0) {
-        await this.refreshFromCloud();
+        await this.refreshFromCloud(result.conflictedOpenShiftRegisterIds);
       }
       if (contextRevisionAtStart === this.tenantContextRevision && tenantAtStart === this.tenantId && this.localMutationRevision === revisionAtStart && result.conflicts.length === 0) {
         this.cloudSyncPending = false;
@@ -578,7 +578,7 @@ export class CashShiftService {
     }
   }
 
-  private async refreshFromCloud(): Promise<void> {
+  private async refreshFromCloud(conflictedLocalRegisterIds: readonly string[] = []): Promise<void> {
     if (!this.tenantId || !this.cloud.isAvailable()) return;
     const refreshRevision = ++this.cloudRefreshRevision;
     const tenantAtStart = this.tenantId;
@@ -599,7 +599,8 @@ export class CashShiftService {
             state.shiftsHistory,
             local.activeShiftsMap,
             local.shiftsHistory,
-            hasPendingSync
+            hasPendingSync,
+            conflictedLocalRegisterIds
           );
           this.cloudHydrating = true;
           this.registers = mergePendingLocalRegisters(state.registers, local.registers, hasPendingSync);

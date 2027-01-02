@@ -119,6 +119,56 @@ test('un conflicto cloud refresca el estado confirmado sin perder la instancia r
   assert.equal(service.getCashRegisters()[0].id, cloudRegister.id);
 });
 
+test('un conflicto de apertura adopta el turno y terminal canónicos sin perder un movimiento pendiente en otra caja', async () => {
+  installLocalStorage();
+  const canonicalRegister = {
+    id: 'cloud-register-canonical', name: 'TEST_Caja_Canonica', terminalCode: '00011', branchCode: '001',
+    isDefault: true, allowsBilling: true, allowsOrdering: true, isActive: true
+  };
+  const canonicalShift = {
+    id: 'cloud-shift-canonical', cashRegisterId: canonicalRegister.id, status: 'OPEN',
+    movements: [], systemSummary: { totalInflows: 0, expectedCashInDrawer: 500 }
+  };
+  let conflictedLocalRegisterId = '';
+  let canonicalState = { registers: [], activeShiftsMap: {}, shiftsHistory: [], currentTerminalId: '' };
+  const cloud = fakeCloud({
+    importLocalConfiguration: async () => {
+      canonicalState = {
+        registers: [canonicalRegister],
+        activeShiftsMap: { [canonicalRegister.id]: canonicalShift },
+        shiftsHistory: [],
+        currentTerminalId: canonicalRegister.id
+      };
+      return {
+        conflicts: ['open shift conflict'],
+        conflictedOpenShiftRegisterIds: [conflictedLocalRegisterId]
+      };
+    }
+  });
+  cloud.getCloudSnapshot = async () => ({ localState: canonicalState });
+  cloud.toLocalState = cloudSnapshot => cloudSnapshot.localState;
+  const service = createCashShiftService({ cloud, audit });
+  service.setTenantContext('tenant-open-conflict-with-other-pending-work');
+
+  const losingRegister = service.createCashRegister({ name: 'TEST_Caja_Conflicto', terminalCode: '00011' });
+  conflictedLocalRegisterId = losingRegister.id;
+  const otherRegister = service.createCashRegister({ name: 'TEST_Caja_Pendiente', terminalCode: '00012' });
+  const losingShift = service.openShift({ id: 'tenant-open-conflict-with-other-pending-work' }, user, 500, undefined, losingRegister.id);
+  const pendingShift = service.openShift({ id: 'tenant-open-conflict-with-other-pending-work' }, user, 700, undefined, otherRegister.id);
+  const pendingMovement = service.recordCashMovement('INFLOW', 1250, 'TEST_mutación pendiente', user.name, user.name, otherRegister.id);
+
+  await sleep(900);
+
+  const activeShifts = service.getAllActiveShiftsMap();
+  assert.equal(activeShifts[canonicalRegister.id]?.id, canonicalShift.id);
+  assert.equal(Object.values(activeShifts).some(shift => shift.id === losingShift.id), false);
+  assert.equal(activeShifts[otherRegister.id]?.id, pendingShift.id);
+  assert.equal(activeShifts[otherRegister.id]?.movements.some(movement => movement.id === pendingMovement.id), true);
+  assert.equal(activeShifts[otherRegister.id]?.systemSummary.totalInflows, 1250);
+  assert.equal(service.getCurrentRegisterId(), canonicalRegister.id);
+  assert.equal(service.cloudSyncPending, true);
+});
+
 test('dos aperturas simultáneas en la misma instancia solo permiten un turno por caja', () => {
   const cloud = fakeCloud();
   const service = createCashShiftService({ cloud, audit });
