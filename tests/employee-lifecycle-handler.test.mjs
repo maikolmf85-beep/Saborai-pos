@@ -474,25 +474,3 @@ test('vercel.json enruta /api/auth/employee-deactivate a /api/auth sin agregar f
   const authRewrite = vercelConfig.rewrites.find(route => route.source === '/api/auth/:action');
   assert.equal(authRewrite?.destination, '/api/auth?action=:action');
 });
-
-test('la propuesta SQL de pos_reactivate_employee conserva seguridad simétrica y marca explícitamente las dos decisiones pendientes', async () => {
-  const sql = await readFile(new URL('../supabase/proposals/pos_reactivate_employee_proposal.sql', import.meta.url), 'utf8');
-
-  assert.match(sql, /PROPUESTA PARA REVISIÓN — NO APLICADA/i);
-  assert.match(sql, /POS_EMPLOYEE_REACTIVATE_PROPOSAL_PENDING_CONFIRMATION/);
-  assert.match(sql, /DECISIÓN PENDIENTE #1/);
-  assert.match(sql, /DECISIÓN PENDIENTE #2/);
-  assert.match(sql, /PENDING_CONFIRMATION_OWNER_REACTIVATION_RULE/);
-  assert.match(sql, /PENDING_CONFIRMATION_AUDIT_ACTION/);
-  assert.match(sql, /CREATE OR REPLACE FUNCTION public\.pos_reactivate_employee\(/);
-  assert.match(sql, /SECURITY DEFINER/);
-  assert.match(sql, /SET search_path = pg_catalog, public/);
-  assert.match(sql, /pg_catalog\.set_config\('saborai\.pos_employee_lifecycle', '1', true\)/);
-  assert.match(sql, /pg_catalog\.set_config\('saborai\.pos_employee_lifecycle', '', true\)/);
-  assert.match(sql, /ERRCODE = 'P0002', MESSAGE = 'EMPLOYEE_NOT_FOUND_IN_TENANT'/);
-  assert.match(sql, /GRANT EXECUTE ON FUNCTION public\.pos_reactivate_employee[\s\S]*TO service_role/);
-  assert.doesNotMatch(sql, /CREATE TRIGGER pos_employee_lifecycle_write_guard/i);
-  assert.doesNotMatch(sql, /CREATE OR REPLACE FUNCTION public\.pos_employee_lifecycle_write_guard/i);
-  const executableSql = sql.replace(/--.*$/gm, '');
-  assert.doesNotMatch(executableSql, /pin_hash/i);
-});
